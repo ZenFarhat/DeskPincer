@@ -6,6 +6,7 @@ pub mod input;
 pub mod mic;
 pub mod process;
 pub mod ui;
+pub mod update;
 
 pub fn prepare() {
     // Set on the system-wide element, the time limit holds for every element of every app.

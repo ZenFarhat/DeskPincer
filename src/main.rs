@@ -11,6 +11,7 @@ mod settings;
 mod talk;
 mod takeover;
 mod tree;
+mod update;
 mod voice;
 
 #[cfg(target_os = "macos")]
@@ -29,10 +30,16 @@ use control::Control;
 use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
-    platform::prepare();
     let args: Vec<String> = std::env::args().collect();
+    // An update asks this of the new version before it trusts it, so it must stay.
+    if args.get(1).is_some_and(|a| a == "version") {
+        println!("{}", update::Version::current());
+        return Ok(());
+    }
+    platform::prepare();
     match args.get(1).map(String::as_str) {
         Some("mcp-bridge") => mcp::bridge(args.get(2).map(String::as_str).unwrap_or("")),
+        Some("finish-update") => update::finish(&args[2..]),
         // For debugging: run one tool from a terminal, e.g. `deskpincer tool look '{}'`.
         // There is nobody to ask here, so anything that needs a yes is refused.
         // Debug builds only: in the real app, other programs could use this to borrow its permissions.
@@ -67,15 +74,17 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        _ => app(),
+        other => app(update::Opening::from_argument(other)),
     }
 }
 
-fn app() -> anyhow::Result<()> {
+fn app(opening: update::Opening) -> anyhow::Result<()> {
     use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     use std::sync::Mutex;
 
     let (settings, settings_note) = settings::Settings::load();
+    // If the file cannot be read, it may say no.
+    let updates = settings.auto_update && settings_note.is_none();
     let settings = Arc::new(Mutex::new(settings));
     let ctl = Arc::new(Control::new(ui::post));
     ctl.takeover.store(settings.lock().unwrap().takeover, std::sync::atomic::Ordering::SeqCst);
@@ -114,6 +123,9 @@ fn app() -> anyhow::Result<()> {
         }
         ui::toggle();
     }));
-    ui::run(agent, ctl, settings, (!notes.is_empty()).then(|| notes.join("\n")));
+    if updates {
+        update::start();
+    }
+    ui::run(agent, ctl, settings, opening, (!notes.is_empty()).then(|| notes.join("\n")));
     Ok(())
 }

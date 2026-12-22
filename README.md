@@ -134,6 +134,7 @@ The file appears once you choose a model in the menu; you can also create it you
 | `effort` | `"medium"` | `"low"` is quicker, `"high"` makes fewer mistakes |
 | `hotkey` | `"ctrl+alt+Space"` | Opens or hides the panel |
 | `takeover` | `false` | `true` stops the work whenever you move the mouse, click or type |
+| `auto_update` | `true` | `false` stops DeskPincer from [updating itself](#updates) |
 | `claude_path` | | Where Claude Code is, if DeskPincer cannot find it |
 | `voice_model` | | `"turbo"`, `"large"` or `"small"`. Choose it in the menu, which also downloads it |
 | `voice_hotkey` | `"ctrl+alt+KeyV"` | Turns the microphone on or off |
@@ -143,6 +144,16 @@ The file appears once you choose a model in the menu; you can also create it you
 If the file has a mistake in it, DeskPincer says so, uses the defaults and keeps a copy in `settings.broken.json`.
 
 To remove everything, delete the app and this folder. Voice models are in its `voice` folder.
+
+## Updates
+
+On macOS, DeskPincer keeps itself up to date from its [GitHub releases](https://github.com/ZenFarhat/DeskPincer/releases). It looks shortly after it starts and then every six hours, which tells GitHub your IP address but nothing about you or your work. Windows does not have this yet.
+
+- **Only genuine releases.** Each one is signed, and DeskPincer installs nothing that does not match the public key built into it.
+- **Not in your way.** It restarts only while it has nothing to do. If you have a conversation, it waits until the panel has been hidden for half an hour, because a restart forgets the conversation.
+- **Never half done.** The new version replaces the old one in a single step. If it does not start, the old one comes back and skips that version.
+
+It needs to be able to change the folder the app is in, which is normally Applications. To turn updates off, set [`auto_update`](#settings) to `false`.
 
 ## Known limits
 
@@ -170,8 +181,23 @@ This is meant for your own use with your own plan. Anthropic does not let develo
 | `control.rs` | Stopping, pausing and asking, shared by all the others |
 | `settings.rs` | The settings file |
 | `takeover.rs` | Decides when your mouse or keyboard takes over |
+| `update.rs` | Installs new releases |
 | `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `mic.rs` (microphone), `process.rs` (starting Claude Code and the speech engine), `ui.rs` (panel, overlay and icon) |
 
 `cargo test` runs the tests. `cargo run -- tool look '{}'` tries a tool from a terminal. This works in debug builds only, and saves its screenshot in the temporary folder.
+
+### Releasing
+
+Raise `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, commit, and push a tag with the same number, such as `v0.2.0`. GitHub Actions then builds, signs and publishes the macOS app.
+
+This needs a signing key, made once with OpenSSL 3 (`brew install openssl@3`; the one that comes with macOS will not do):
+
+```sh
+(umask 077; openssl genpkey -algorithm ed25519 -out ~/deskpincer-update-key.pem)
+openssl pkey -in ~/deskpincer-update-key.pem -pubout -out scripts/update-public-key.pem
+gh secret set UPDATE_SIGNING_KEY --repo ZenFarhat/DeskPincer < ~/deskpincer-update-key.pem
+```
+
+Commit `scripts/update-public-key.pem`. Keep the private key somewhere safe, such as a password manager, and never in the repository. Installed apps trust only this key: if it is lost, they cannot update themselves any more, and if it leaks, someone else could write their updates.
 
 The icons are drawn from `icons/mark.png` with `swift scripts/icon.swift icons`.

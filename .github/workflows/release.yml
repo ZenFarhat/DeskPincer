@@ -26,9 +26,27 @@ jobs:
           codesign --verify --strict dist/DeskPincer.app
           ditto -c -k --keepParent dist/DeskPincer.app "$zip"
           shasum -a 256 "$zip" > "$zip.sha256"
+      - name: Sign for automatic updates
+        # The app installs only what this key signed. Checking the result against the public key in
+        # the repository catches a wrong or missing secret before anything is published.
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::The secret UPDATE_SIGNING_KEY is missing. See Releasing in README.md."
+            exit 1
+          fi
+          zip="DeskPincer-${GITHUB_REF_NAME}-macos-arm64.zip"
+          # The openssl that comes with macOS cannot do this.
+          openssl="$(brew --prefix openssl@3)/bin/openssl"
+          key="$RUNNER_TEMP/update-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
+          "$openssl" pkeyutl -sign -rawin -inkey "$key" -in "$zip" -out "$zip.sig"
+          "$openssl" pkeyutl -verify -rawin -pubin -inkey scripts/update-public-key.pem -in "$zip" -sigfile "$zip.sig"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           zip="DeskPincer-${GITHUB_REF_NAME}-macos-arm64.zip"
-          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" --verify-tag --generate-notes
+          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" "$zip.sig" --verify-tag --generate-notes

@@ -11,6 +11,8 @@ anyhow = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 global-hotkey = "0.7"
+# Only checks signatures, so nothing beyond the bare minimum.
+ed25519-dalek = { version = "3", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

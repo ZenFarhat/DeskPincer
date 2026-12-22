@@ -10,6 +10,7 @@ use crate::geom::{Point, Rect};
 use crate::history::{Entry, History, NOTHING_YET};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
+use crate::update::{Opening, Rest};
 use crate::voice;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
@@ -274,7 +275,7 @@ pub struct Ui {
     account: RefCell<String>,
 }
 
-pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, startup_note: Option<String>) {
+pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, opening: Opening, startup_note: Option<String>) {
     let ui = match Ui::build(agent.clone(), ctl, settings) {
         Ok(ui) => ui,
         Err(e) => {
@@ -292,7 +293,11 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
         motion::start(|| wake(FRAME));
         ui.place();
         ui.arrange();
-        ui.show();
+        match opening {
+            Opening::Focused => ui.show(),
+            Opening::Visible => ui.appear(),
+            Opening::Hidden => {}
+        }
         if let Some(note) = startup_note {
             ui.handle(Event::Problem(note));
         }
@@ -391,6 +396,19 @@ impl talk::Panel for Ui {
 }
 
 impl Ui {
+    /// Whether a restart would get in nobody's way. None if it would.
+    pub fn rest(&self) -> Option<Rest> {
+        let idle = !self.ctl.busy.load(SeqCst) && !self.ctl.confirming.load(SeqCst) && !self.talk.is_on() && !self.talk.is_downloading();
+        let rest = Rest { conversation: !self.history.borrow().entries().is_empty(), visible: unsafe { IsWindowVisible(self.panel) }.as_bool() };
+        // Someone may still be reading.
+        (idle && self.field_is_empty() && !(rest.conversation && rest.visible)).then_some(rest)
+    }
+
+    /// The window's end does the rest.
+    pub fn quit(&self) {
+        let _ = unsafe { DestroyWindow(self.panel) };
+    }
+
     fn build(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>) -> windows::core::Result<Ui> {
         unsafe {
             let module = GetModuleHandleW(None)?.into();
@@ -529,9 +547,7 @@ impl Ui {
                 self.agent.reset();
                 self.show();
             }
-            QUIT => unsafe {
-                let _ = DestroyWindow(self.panel);
-            },
+            QUIT => self.quit(),
             n if (MODEL..MODEL + MODELS.len()).contains(&n) => {
                 {
                     let mut s = self.settings.lock().unwrap();

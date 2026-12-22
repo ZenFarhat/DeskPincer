@@ -11,6 +11,8 @@ pub struct Settings {
     pub hotkey: String,
     /// Whether moving the mouse, clicking or typing stops the agent. Esc always does.
     pub takeover: bool,
+    /// Whether to install new releases by itself, see `update.rs`.
+    pub auto_update: bool,
     /// The chosen speech model, see `voice.rs`. None until the user picks one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_model: Option<String>,
@@ -32,6 +34,7 @@ impl Default for Settings {
             effort: "medium".into(),
             hotkey: "ctrl+alt+Space".into(),
             takeover: false,
+            auto_update: true,
             voice_model: None,
             voice_hotkey: "ctrl+alt+KeyV".into(),
             voice_language: "auto".into(),
@@ -93,7 +96,9 @@ mod tests {
         assert!(Settings::load_from(&dir).1.is_none(), "a missing file is normal");
         std::fs::write(dir.join("settings.json"), r#"{"model": "opus"}"#).unwrap();
         let (settings, note) = Settings::load_from(&dir);
-        assert!(settings.model == "opus" && settings.effort == "medium" && note.is_none());
+        assert!(settings.model == "opus" && settings.effort == "medium" && settings.auto_update && note.is_none());
+        std::fs::write(dir.join("settings.json"), r#"{"auto_update": false}"#).unwrap();
+        assert!(!Settings::load_from(&dir).0.auto_update);
         let broken = r#"{"model": "opus",}"#;
         std::fs::write(dir.join("settings.json"), broken).unwrap();
         let (settings, note) = Settings::load_from(&dir);

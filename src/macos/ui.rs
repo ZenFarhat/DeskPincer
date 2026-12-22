@@ -6,6 +6,7 @@ use crate::control::{Control, Event, Mark};
 use crate::history::{Entry, History, NOTHING_YET};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
+use crate::update::{Opening, Rest};
 use crate::{ax, capture, voice};
 use core_graphics::geometry::CGRect;
 use dispatch2::DispatchQueue;
@@ -163,10 +164,7 @@ define_class!(
         }
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
-            self.ivars().agent.shut_down();
-            voice::shut_down();
-            UI.with(|ui| if let Some(ui) = ui.get() { talk::stop(ui); });
-            NSApplication::sharedApplication(self.mtm()).terminate(None);
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.quit() });
         }
     }
 );
@@ -235,7 +233,7 @@ fn without_animation(f: impl FnOnce()) {
     CATransaction::commit();
 }
 
-pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, startup_note: Option<String>) {
+pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, opening: Opening, startup_note: Option<String>) {
     let mtm = MainThreadMarker::new().expect("the UI must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -243,7 +241,11 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
     UI.with(|cell| {
         let _ = cell.set(ui);
         let ui = cell.get().unwrap();
-        ui.show();
+        match opening {
+            Opening::Focused => ui.show(),
+            Opening::Visible => ui.appear(),
+            Opening::Hidden => {}
+        }
         if ui.permitted() {
             if let Some(note) = startup_note {
                 ui.handle(Event::Problem(note));
@@ -535,6 +537,21 @@ impl Ui {
         ui.place();
         ui.layout();
         ui
+    }
+
+    /// Whether a restart would get in nobody's way. None if it would.
+    pub fn rest(&self) -> Option<Rest> {
+        let idle = !self.ctl.busy.load(SeqCst) && !self.ctl.confirming.load(SeqCst) && !self.talk.is_on() && !self.talk.is_downloading();
+        let rest = Rest { conversation: !self.history.borrow().entries().is_empty(), visible: self.panel.isVisible() };
+        // Someone may still be reading.
+        (idle && self.field_is_empty() && !(rest.conversation && rest.visible)).then_some(rest)
+    }
+
+    pub fn quit(&self) {
+        self.controller.ivars().agent.shut_down();
+        voice::shut_down();
+        talk::stop(self);
+        NSApplication::sharedApplication(self.mtm).terminate(None);
     }
 
     fn tick_model(&self, id: &str) {

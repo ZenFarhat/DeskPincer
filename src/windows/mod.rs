@@ -8,6 +8,7 @@ mod motion;
 mod paint;
 pub mod process;
 pub mod ui;
+pub mod update;
 
 /// Must run before anything asks for a position on the screen.
 pub fn prepare() {

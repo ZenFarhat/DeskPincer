@@ -1,0 +1,33 @@
+[package]
+name = "deskcaptain"
+version = "0.1.0"
+edition = "2021"
+description = "Tell Claude what to do on your Mac, and watch it happen."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+global-hotkey = "0.7"
+core-foundation = "0.10"
+core-graphics = { version = "0.25", features = ["highsierra"] }
+accessibility-sys = "0.2"
+libc = "0.2"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-quartz-core = "0.3"
+objc2-screen-capture-kit = "0.3"
+
+# JPEG encoding is painfully slow unoptimised.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+incremental = true

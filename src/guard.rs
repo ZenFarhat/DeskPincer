@@ -1,0 +1,239 @@
+//! Decides which actions need the user's yes, and which never happen.
+//!
+//! These rules run in the app, not in the prompt, so a confused or manipulated model
+//! cannot talk its way past them. They read names on the screen, which makes them a
+//! safety net and not a guarantee.
+
+use crate::input::Combo;
+
+#[derive(Debug, PartialEq)]
+pub enum Verdict {
+    Go,
+    Ask(String),
+    Refuse(String),
+}
+
+/// What an action is about to touch.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct Target {
+    pub app: String,
+    pub bundle: String,
+    pub window: String,
+    /// Name of the control under the pointer, or of the focused field.
+    pub label: String,
+    pub role: String,
+    pub secure: bool,
+}
+
+const RISKY: &[&str] = &[
+    "send", "post", "publish", "tweet", "reply", "share", "submit", "delete", "remove", "erase", "trash", "discard", "wipe",
+    "buy", "purchase", "pay", "checkout", "order", "subscribe", "unsubscribe", "transfer", "donate", "book", "confirm", "accept",
+    "agree", "authorize", "authorise", "allow", "grant", "install", "uninstall", "reset", "restore", "call", "deactivate", "replace",
+    "overwrite",
+];
+const RISKY_PHRASES: &[&str] =
+    &["place order", "check out", "sign out", "log out", "empty bin", "empty trash", "move to bin", "don't save", "shut down", "restart", "turn off"];
+/// Names that contain a risky word but only open something or show a list.
+const HARMLESS: &[&str] = &[
+    "sent", "order history", "your orders", "sort order", "order by", "remove filter", "bookmarks", "address book", "post office",
+    "call history", "share price",
+];
+
+const MESSAGING: &[&str] = &[
+    "com.apple.MobileSMS", "net.whatsapp.WhatsApp", "com.tinyspeck.slackmacgap", "com.hnc.Discord", "ru.keepcoder.Telegram",
+    "org.telegram.desktop", "com.microsoft.teams2", "com.facebook.archon", "org.whispersystems.signal-desktop",
+];
+const TERMINALS: &[&str] = &[
+    "com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty",
+    "org.alacritty", "com.github.wez.wezterm", "com.apple.ScriptEditor2",
+];
+const BROWSERS: &[&str] = &[
+    "com.apple.Safari", "com.google.Chrome", "company.thebrowser.Browser", "org.mozilla.firefox", "com.brave.Browser",
+    "com.microsoft.edgemac", "com.vivaldi.Vivaldi", "com.operasoftware.Opera", "company.thebrowser.dia",
+];
+/// Password managers and the system's own permission prompts.
+const OFF_LIMITS: &[&str] = &[
+    "com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password", "com.agilebits.onepassword7",
+    "com.bitwarden.desktop", "com.apple.SecurityAgent", "com.apple.UserNotificationCenter", "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.coreservices.uiagent",
+];
+
+fn risky_word(label: &str) -> Option<&'static str> {
+    let l = label.to_lowercase().replace('’', "'");
+    if HARMLESS.iter().any(|h| l.contains(h)) {
+        return None;
+    }
+    if let Some(p) = RISKY_PHRASES.iter().find(|p| l.contains(*p)) {
+        return Some(p);
+    }
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).collect();
+    RISKY.iter().find(|r| words.contains(*r)).copied()
+}
+
+/// Rules that hold for any action aimed at this app.
+pub fn off_limits(t: &Target) -> Option<String> {
+    if OFF_LIMITS.contains(&t.bundle.as_str()) {
+        return Some(format!("{} is off limits. Ask the user to do this part.", t.app));
+    }
+    if t.bundle == "com.apple.systempreferences" && t.window.contains("Privacy") {
+        return Some("Privacy and security settings are off limits. Ask the user to change them.".into());
+    }
+    None
+}
+
+fn short(label: &str) -> String {
+    crate::ax::clip(label, 60)
+}
+
+pub fn click(t: &Target) -> Verdict {
+    if let Some(why) = off_limits(t) {
+        return Verdict::Refuse(why);
+    }
+    // Long names are content, such as a mail subject that happens to contain "order".
+    let is_button = matches!(t.role.as_str(), "AXButton" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton");
+    if is_button || t.label.chars().count() <= 40 {
+        if risky_word(&t.label).is_some() {
+            return Verdict::Ask(format!("Click “{}” in {}", short(&t.label), t.app));
+        }
+    }
+    Verdict::Go
+}
+
+pub fn menu(t: &Target, path: &[String]) -> Verdict {
+    if let Some(why) = off_limits(t) {
+        return Verdict::Refuse(why);
+    }
+    let last = path.last().map(String::as_str).unwrap_or("");
+    match risky_word(last) {
+        Some(_) => Verdict::Ask(format!("Choose “{}” in {}", path.join(" › "), t.app)),
+        None => Verdict::Go,
+    }
+}
+
+pub fn key(t: &Target, combo: &Combo) -> Verdict {
+    if let Some(why) = off_limits(t) {
+        return Verdict::Refuse(why);
+    }
+    if combo.is_return() {
+        return press_return(t, combo.cmd());
+    }
+    if combo.cmd() && matches!(combo.key.as_str(), "delete" | "backspace") {
+        return Verdict::Ask(format!("Press ⌘⌫ (delete) in {}", t.app));
+    }
+    if t.bundle == "com.apple.mail" && combo.cmd() && combo.key == "d" {
+        return Verdict::Ask("Send this email".into());
+    }
+    if matches!(combo.key.as_str(), "space") && risky_word(&t.label).is_some() && t.role == "AXButton" {
+        return Verdict::Ask(format!("Press “{}” in {}", short(&t.label), t.app));
+    }
+    Verdict::Go
+}
+
+/// Return is harmless in a search box, but it sends a message in a chat and runs a command in a terminal.
+fn press_return(t: &Target, with_cmd: bool) -> Verdict {
+    if TERMINALS.contains(&t.bundle.as_str()) {
+        return Verdict::Ask(format!("Run the typed command in {}", t.app));
+    }
+    if MESSAGING.contains(&t.bundle.as_str()) {
+        return Verdict::Ask(format!("Press Return in {}, which may send a message", t.app));
+    }
+    if BROWSERS.contains(&t.bundle.as_str()) && (with_cmd || t.role == "AXTextArea") {
+        return Verdict::Ask(format!("Press Return in “{}”, which may send or post what was typed", short(&t.window)));
+    }
+    if matches!(t.role.as_str(), "AXButton") && risky_word(&t.label).is_some() {
+        return Verdict::Ask(format!("Press “{}” in {}", short(&t.label), t.app));
+    }
+    Verdict::Go
+}
+
+pub fn type_text(t: &Target, text: &str) -> Verdict {
+    if let Some(why) = off_limits(t) {
+        return Verdict::Refuse(why);
+    }
+    if t.secure {
+        return Verdict::Refuse("That is a password field. Ask the user to fill it in.".into());
+    }
+    if text.contains(['\n', '\r']) {
+        return press_return(t, false);
+    }
+    Verdict::Go
+}
+
+pub fn url(url: &str) -> Verdict {
+    let l = url.trim().to_lowercase();
+    if ["https://", "http://", "mailto:"].iter().any(|s| l.starts_with(s)) {
+        Verdict::Go
+    } else {
+        Verdict::Refuse("Only http, https and mailto links can be opened.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::parse_combo;
+
+    fn at(bundle: &str, role: &str, label: &str) -> Target {
+        Target { app: "App".into(), bundle: bundle.into(), role: role.into(), label: label.into(), ..Default::default() }
+    }
+    fn asks(v: Verdict) -> bool {
+        matches!(v, Verdict::Ask(_))
+    }
+    fn refuses(v: Verdict) -> bool {
+        matches!(v, Verdict::Refuse(_))
+    }
+
+    #[test]
+    fn risky_buttons_ask() {
+        for l in ["Send", "Delete Photo", "Place Order", "Pay $20.00", "Move to Bin", "Don’t Save", "Send ⌘↩"] {
+            assert!(asks(click(&at("x", "AXButton", l))), "{l}");
+        }
+    }
+
+    #[test]
+    fn ordinary_buttons_go() {
+        for l in ["Search", "Sent", "Order History", "Sender", "New Tab", "Postcards", "Bookmarks", ""] {
+            assert_eq!(click(&at("x", "AXButton", l)), Verdict::Go, "{l}");
+        }
+    }
+
+    #[test]
+    fn long_link_text_is_content() {
+        let l = "Your order from the garden centre is on its way and will arrive on Tuesday";
+        assert_eq!(click(&at("x", "AXLink", l)), Verdict::Go);
+    }
+
+    #[test]
+    fn return_depends_on_where() {
+        let ret = parse_combo("return").unwrap();
+        assert!(asks(key(&at("com.apple.MobileSMS", "AXTextField", ""), &ret)));
+        assert!(asks(key(&at("com.apple.Terminal", "AXTextArea", ""), &ret)));
+        assert!(asks(key(&at("com.google.Chrome", "AXTextArea", ""), &ret)));
+        assert_eq!(key(&at("com.google.Chrome", "AXTextField", "Address"), &ret), Verdict::Go);
+        assert_eq!(key(&at("com.apple.TextEdit", "AXTextArea", ""), &ret), Verdict::Go);
+        // A line break inside typed text is the same key press.
+        assert!(asks(type_text(&at("com.apple.Terminal", "AXTextArea", ""), "rm -rf x\n")));
+        assert_eq!(type_text(&at("com.apple.TextEdit", "AXTextArea", ""), "a\nb"), Verdict::Go);
+    }
+
+    #[test]
+    fn secrets_and_permissions_are_refused() {
+        let mut t = at("x", "AXTextField", "Password");
+        t.secure = true;
+        assert!(refuses(type_text(&t, "hunter2")));
+        assert!(refuses(click(&at("com.apple.SecurityAgent", "AXButton", "OK"))));
+        let mut s = at("com.apple.systempreferences", "AXCheckBox", "x");
+        s.window = "Privacy & Security".into();
+        assert!(refuses(click(&s)));
+        s.window = "Appearance".into();
+        assert_eq!(click(&s), Verdict::Go);
+    }
+
+    #[test]
+    fn urls() {
+        assert_eq!(url("https://example.com"), Verdict::Go);
+        for u in ["file:///etc/passwd", "shortcuts://run-shortcut?name=x", "javascript:alert(1)"] {
+            assert!(refuses(url(u)), "{u}");
+        }
+    }
+}

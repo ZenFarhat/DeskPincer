@@ -4,7 +4,8 @@
 use crate::agent::Agent;
 use crate::control::{Control, Event, Mark};
 use crate::settings::Settings;
-use crate::{ax, capture};
+use crate::{apps, ax, capture};
+use super::voice::{self, Recording};
 use core_graphics::geometry::CGRect;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -14,7 +15,7 @@ use objc2_app_kit::*;
 use objc2_core_graphics::{CGColor, CGPath};
 use objc2_foundation::*;
 use objc2_quartz_core::*;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 
@@ -29,23 +30,26 @@ thread_local! {
 }
 
 pub fn post(e: Event) {
+    on_ui(move |ui| ui.handle(e));
+}
+
+/// Runs something with the UI, from any thread.
+fn on_ui(f: impl FnOnce(&Ui) + Send + 'static) {
     DispatchQueue::main().exec_async(move || {
         UI.with(|ui| {
             if let Some(ui) = ui.get() {
-                ui.handle(e)
+                f(ui)
             }
         })
     });
 }
 
 pub fn toggle() {
-    DispatchQueue::main().exec_async(|| {
-        UI.with(|ui| {
-            if let Some(ui) = ui.get() {
-                ui.toggle()
-            }
-        })
-    });
+    on_ui(|ui| ui.toggle());
+}
+
+pub fn toggle_voice() {
+    on_ui(|ui| ui.press_voice());
 }
 
 define_class!(
@@ -111,17 +115,20 @@ define_class!(
         fn submit(&self, _: &AnyObject) {
             UI.with(|ui| {
                 let Some(ui) = ui.get() else { return };
-                let text = ui.input.stringValue().to_string();
-                if text.trim().is_empty() {
-                    return;
+                // Return while speaking means: that was all, do it.
+                if !ui.finish_voice(true) {
+                    ui.send_input();
                 }
-                if !ui.permitted() {
-                    return;
-                }
-                ui.input.setStringValue(ns_string!(""));
-                ui.let_go();
-                self.ivars().agent.send(text.trim().to_string());
             });
+        }
+        #[unsafe(method(voice:))]
+        fn voice(&self, _: &AnyObject) {
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.press_voice() });
+        }
+        #[unsafe(method(pickVoice:))]
+        fn pick_voice(&self, item: &NSMenuItem) {
+            let Some(model) = voice::MODELS.get(item.tag() as usize) else { return };
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.pick_voice(model) });
         }
         #[unsafe(method(stop:))]
         fn stop(&self, _: &AnyObject) {
@@ -158,6 +165,8 @@ define_class!(
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
             self.ivars().agent.shut_down();
+            voice::shut_down();
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.cancel_voice(); });
             NSApplication::sharedApplication(self.mtm()).terminate(None);
         }
     }
@@ -167,6 +176,13 @@ struct View {
     reply: String,
     status: Option<String>,
     question: Option<String>,
+}
+
+enum Voice {
+    Off,
+    Recording(Recording),
+    /// Whisper is at work. The number tells a cancelled recording's text from the current one's.
+    Writing { id: u64, send: bool },
 }
 
 struct Ui {
@@ -184,6 +200,12 @@ struct Ui {
     deny: Retained<NSButton>,
     line: Retained<NSBox>,
     input: Retained<NSTextField>,
+    mic: Retained<NSButton>,
+    voice: RefCell<Voice>,
+    voice_count: Cell<u64>,
+    /// Percentage of the speech model that has arrived.
+    downloading: Cell<Option<u64>>,
+    voices: Vec<Retained<NSMenuItem>>,
     overlay: Retained<NSPanel>,
     border: Retained<CAShapeLayer>,
     ring: Retained<CAShapeLayer>,
@@ -191,7 +213,7 @@ struct Ui {
     account: Retained<NSMenuItem>,
     models: Vec<Retained<NSMenuItem>>,
     _status_item: Retained<NSStatusItem>,
-    _controller: Retained<Controller>,
+    controller: Retained<Controller>,
     view: RefCell<View>,
 }
 
@@ -333,7 +355,11 @@ impl Ui {
             input.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         }
 
-        let parts: [&NSView; 9] = [&scroll, &spinner, &status, &stop, &question, &allow, &deny, &line, &input];
+        let mic = button("", sel!(voice:));
+        mic.setBordered(false);
+        mic.setImagePosition(NSCellImagePosition::ImageOnly);
+
+        let parts: [&NSView; 10] = [&scroll, &spinner, &status, &stop, &question, &allow, &deny, &line, &input, &mic];
         for v in parts {
             body.addSubview(v);
         }
@@ -404,6 +430,20 @@ impl Ui {
             .collect();
         model_item.setSubmenu(Some(&model_menu));
         menu.addItem(&model_item);
+        let voice_item = item("Voice", None, "");
+        let voice_menu = NSMenu::new(mtm);
+        let voices: Vec<_> = voice::MODELS
+            .iter()
+            .enumerate()
+            .map(|(n, model)| {
+                let i = item(model.title, Some(sel!(pickVoice:)), "");
+                i.setTag(n as isize);
+                voice_menu.addItem(&i);
+                i
+            })
+            .collect();
+        voice_item.setSubmenu(Some(&voice_menu));
+        menu.addItem(&voice_item);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item("Quit DeskCaptain", Some(sel!(quit:)), "q"));
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -436,11 +476,14 @@ impl Ui {
         NSApplication::sharedApplication(mtm).setMainMenu(Some(&main));
 
         let ui = Ui {
-            mtm, ctl, panel, body, scroll, reply, spinner, status, stop, question, allow, deny, line, input, overlay, border, ring, marks,
-            account, models, _status_item: status_item, _controller: controller,
+            mtm, ctl, panel, body, scroll, reply, spinner, status, stop, question, allow, deny, line, input, mic, voices, overlay, border, ring, marks,
+            account, models, _status_item: status_item, controller,
+            voice: RefCell::new(Voice::Off), voice_count: Cell::new(0), downloading: Cell::new(None),
             view: RefCell::new(View { reply: String::new(), status: None, question: None }),
         };
         ui.tick_model(&settings.lock().unwrap().model);
+        ui.tick_voice(settings.lock().unwrap().voice_model.as_deref());
+        ui.show_voice();
         ui.place();
         ui.layout();
         ui
@@ -450,6 +493,193 @@ impl Ui {
         for (item, (model, _)) in self.models.iter().zip(MODELS) {
             item.setState(if model == id { NSControlStateValueOn } else { NSControlStateValueOff });
         }
+    }
+
+    fn tick_voice(&self, id: Option<&str>) {
+        for (item, model) in self.voices.iter().zip(&voice::MODELS) {
+            item.setState(if Some(model.id) == id { NSControlStateValueOn } else { NSControlStateValueOff });
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        self.controller.ivars().settings.lock().unwrap().clone()
+    }
+
+    fn send_input(&self) {
+        let text = self.input.stringValue().to_string();
+        if text.trim().is_empty() || !self.permitted() {
+            return;
+        }
+        self.input.setStringValue(ns_string!(""));
+        self.let_go();
+        self.controller.ivars().agent.send(text.trim().to_string());
+    }
+
+    /// Tells the user something without touching the state of the work.
+    fn say(&self, text: String) {
+        self.view.borrow_mut().reply = text;
+        self.panel.orderFrontRegardless();
+        self.layout();
+    }
+
+    /// Downloads the model if needed, then uses it from now on.
+    fn pick_voice(&self, model: &'static voice::Model) {
+        if self.downloading.get().is_some() {
+            return self.say("Another voice model is still downloading.".into());
+        }
+        if model.installed() {
+            return self.use_voice(model);
+        }
+        self.downloading.set(Some(0));
+        self.show_voice();
+        self.show();
+        std::thread::spawn(move || {
+            let done = model.download(|percent| {
+                on_ui(move |ui| {
+                    if ui.downloading.get().is_some_and(|p| p != percent) {
+                        ui.downloading.set(Some(percent));
+                        ui.show_voice();
+                    }
+                })
+            });
+            on_ui(move |ui| {
+                ui.downloading.set(None);
+                ui.show_voice();
+                match done {
+                    Ok(()) => ui.use_voice(model),
+                    Err(e) => ui.say(e.to_string()),
+                }
+            });
+        });
+    }
+
+    fn use_voice(&self, model: &voice::Model) {
+        {
+            let mut s = self.controller.ivars().settings.lock().unwrap();
+            s.voice_model = Some(model.id.into());
+            let _ = s.save();
+        }
+        self.tick_voice(Some(model.id));
+        self.say(match voice::engine() {
+            Ok(_) => "Voice is ready. Click the microphone and speak. Press Return to send, or click again to check the text first.".into(),
+            Err(e) => e.to_string(),
+        });
+    }
+
+    /// The microphone button and its shortcut: starts listening, or stops and shows the text.
+    fn press_voice(&self) {
+        self.show();
+        if !self.finish_voice(false) {
+            if let Err(e) = self.start_voice() {
+                self.say(e.to_string());
+            }
+        }
+    }
+
+    fn start_voice(&self) -> anyhow::Result<()> {
+        if self.downloading.get().is_some() {
+            return Ok(());
+        }
+        voice::engine()?;
+        if !self.settings().voice_model.as_deref().and_then(voice::model).is_some_and(|m| m.installed()) {
+            anyhow::bail!("To speak instead of typing, choose a model under Voice in the menu bar icon. It downloads once and then runs on this Mac.");
+        }
+        match voice::allowed() {
+            Some(true) => {}
+            Some(false) => anyhow::bail!("DeskCaptain may not use the microphone. Turn it on in System Settings › Privacy & Security › Microphone."),
+            None => {
+                voice::request_access(|| {
+                    on_ui(|ui| {
+                        if voice::allowed() == Some(true) && matches!(*ui.voice.borrow(), Voice::Off) {
+                            ui.press_voice();
+                        }
+                    })
+                });
+                return Ok(());
+            }
+        }
+        let recording = Recording::start()?;
+        self.voice.replace(Voice::Recording(recording));
+        self.show_voice();
+        Ok(())
+    }
+
+    /// Ends the recording and has it written out. Returns false if there was none.
+    fn finish_voice(&self, send: bool) -> bool {
+        let id = self.voice_count.get() + 1;
+        let recording = match self.voice.replace(Voice::Off) {
+            Voice::Off => return false,
+            Voice::Writing { id, send: before } => {
+                self.voice.replace(Voice::Writing { id, send: send || before });
+                return true;
+            }
+            Voice::Recording(r) => r,
+        };
+        self.voice_count.set(id);
+        self.voice.replace(Voice::Writing { id, send });
+        self.show_voice();
+        let sound = recording.finish();
+        let settings = self.settings();
+        std::thread::spawn(move || {
+            let hint = format!("DeskCaptain, Claude, {}.", apps::front().map(|a| a.name).unwrap_or_default());
+            let text = match settings.voice_model.as_deref().and_then(voice::model) {
+                Some(model) => voice::transcribe(&sound, model, &settings.voice_language, &hint),
+                None => Err(anyhow::anyhow!("No voice model is chosen.")),
+            };
+            drop(sound);
+            on_ui(move |ui| ui.heard(id, text));
+        });
+        true
+    }
+
+    fn heard(&self, id: u64, text: anyhow::Result<String>) {
+        let send = match *self.voice.borrow() {
+            Voice::Writing { id: current, send } if current == id => send,
+            _ => return,
+        };
+        self.voice.replace(Voice::Off);
+        self.show_voice();
+        match text {
+            Ok(text) => {
+                // Goes after anything already typed.
+                let typed = self.input.stringValue().to_string();
+                let all = if typed.trim().is_empty() { text } else { format!("{} {text}", typed.trim_end()) };
+                self.input.setStringValue(&NSString::from_str(&all));
+                if let Some(editor) = self.input.currentEditor() {
+                    editor.setSelectedRange(NSRange::new(all.encode_utf16().count(), 0));
+                }
+                if send {
+                    self.send_input();
+                }
+            }
+            Err(e) => self.say(e.to_string()),
+        }
+    }
+
+    /// Throws the recording away. Returns false if there was none.
+    fn cancel_voice(&self) -> bool {
+        let was_on = !matches!(self.voice.replace(Voice::Off), Voice::Off);
+        self.show_voice();
+        was_on
+    }
+
+    /// Shows in the input row what the microphone is doing.
+    fn show_voice(&self) {
+        let (hint, symbol, color, tip) = match (&*self.voice.borrow(), self.downloading.get()) {
+            (Voice::Recording(_), _) => {
+                ("Listening… Return sends, Esc cancels".to_string(), "stop.circle.fill", NSColor::systemRedColor(), "Stop and check the text")
+            }
+            (Voice::Writing { .. }, _) => ("Writing it down…".into(), "waveform", amber(1.0), "Writing it down"),
+            (Voice::Off, Some(percent)) => {
+                (format!("Downloading voice model… {percent}%"), "arrow.down.circle", NSColor::secondaryLabelColor(), "Downloading the voice model")
+            }
+            (Voice::Off, None) => ("What should I do?".into(), "mic", NSColor::secondaryLabelColor(), "Speak instead of typing"),
+        };
+        self.input.setPlaceholderString(Some(&NSString::from_str(&hint)));
+        let tip = NSString::from_str(tip);
+        self.mic.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&tip)).as_deref());
+        self.mic.setContentTintColor(Some(&color));
+        self.mic.setToolTip(Some(&tip));
     }
 
     /// Puts the panel at the bottom centre of the main display.
@@ -498,6 +728,9 @@ impl Ui {
     }
 
     fn escape(&self) {
+        if self.cancel_voice() {
+            return;
+        }
         if self.ctl.busy.load(SeqCst) || self.ctl.just_stopped() {
             self.let_go()
         } else {
@@ -583,7 +816,8 @@ impl Ui {
     fn layout(&self) {
         let view = self.view.borrow();
         let inner = WIDTH - 2.0 * PAD;
-        self.input.setFrame(rect(PAD, (ROW - 24.0) / 2.0, inner, 24.0));
+        self.input.setFrame(rect(PAD, (ROW - 24.0) / 2.0, inner - 36.0, 24.0));
+        self.mic.setFrame(rect(WIDTH - PAD - 26.0, (ROW - 28.0) / 2.0, 28.0, 28.0));
         let mut y = ROW;
 
         let question = view.question.as_deref();

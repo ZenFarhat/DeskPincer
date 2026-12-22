@@ -11,6 +11,12 @@ pub struct Settings {
     pub hotkey: String,
     /// Whether moving the mouse, clicking or typing stops the agent. Esc always does.
     pub takeover: bool,
+    /// The chosen speech model, see `voice.rs`. None until the user picks one. Voice is macOS only for now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_model: Option<String>,
+    pub voice_hotkey: String,
+    /// Such as "en" or "de"; "auto" works it out from the recording.
+    pub voice_language: String,
     /// Set only if DeskCaptain cannot find Claude Code by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_path: Option<PathBuf>,
@@ -18,7 +24,16 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { model: "sonnet".into(), effort: "medium".into(), hotkey: "ctrl+alt+Space".into(), takeover: false, claude_path: None }
+        Settings {
+            model: "sonnet".into(),
+            effort: "medium".into(),
+            hotkey: "ctrl+alt+Space".into(),
+            takeover: false,
+            voice_model: None,
+            voice_hotkey: "ctrl+alt+KeyV".into(),
+            voice_language: "auto".into(),
+            claude_path: None,
+        }
     }
 }
 

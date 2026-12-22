@@ -92,15 +92,27 @@ fn app() -> anyhow::Result<()> {
 
     // Must stay alive for as long as the app runs.
     let hotkeys = GlobalHotKeyManager::new()?;
-    let wanted = settings.lock().unwrap().hotkey.clone();
-    let registered = wanted.parse::<HotKey>().map_err(|e| e.to_string()).and_then(|k| hotkeys.register(k).map_err(|e| e.to_string()));
-    GlobalHotKeyEvent::set_event_handler(Some(|e: GlobalHotKeyEvent| {
-        if e.state == HotKeyState::Pressed {
-            ui::toggle();
+    let register = |wanted: &str| {
+        let key = wanted.parse::<HotKey>().map_err(|e| e.to_string());
+        key.and_then(|k| hotkeys.register(k).map(|_| k.id()).map_err(|e| e.to_string())).map_err(|e| format!("The shortcut {wanted} is not available ({e})."))
+    };
+    let mut notes: Vec<String> = settings_note.into_iter().collect();
+    let wanted = settings.lock().unwrap().clone();
+    if let Err(e) = register(&wanted.hotkey) {
+        notes.push(format!("{e} Click the DeskCaptain icon instead."));
+    }
+    #[cfg(target_os = "macos")]
+    let voice = register(&wanted.voice_hotkey).map_err(|e| notes.push(format!("{e} Click the microphone in the panel instead."))).ok();
+    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+        if e.state != HotKeyState::Pressed {
+            return;
         }
+        #[cfg(target_os = "macos")]
+        if voice == Some(e.id) {
+            return ui::toggle_voice();
+        }
+        ui::toggle();
     }));
-    let hotkey_note = registered.err().map(|e| format!("The shortcut {wanted} is not available ({e}). Click the DeskCaptain icon instead."));
-    let notes: Vec<String> = settings_note.into_iter().chain(hotkey_note).collect();
     ui::run(agent, ctl, settings, (!notes.is_empty()).then(|| notes.join("\n")));
     Ok(())
 }

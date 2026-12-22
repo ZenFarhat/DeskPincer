@@ -32,11 +32,22 @@ It sits in the notification area: click the icon to open the panel, right-click 
 | | |
 |---|---|
 | Open or hide the panel | Control-Option-Space (Ctrl+Alt+Space on Windows) |
+| Speak instead of typing (macOS) | The microphone in the panel, or Control-Option-V. Return sends what you said, a second click shows it first, Esc cancels |
 | Stop | Esc, or Stop |
 | See the conversation so far (Windows) | The arrow in the panel. Right-click a message to copy it |
 | Change model, start a new conversation, quit | Menu bar icon (right-click the tray icon on Windows) |
 
 You can type another message while it works, to correct or add something. An amber edge around the screen means it has the mouse.
+
+## Voice (macOS)
+
+Speech is turned into text on your Mac by [Whisper](https://github.com/ggml-org/whisper.cpp). Nothing you say is uploaded, and each recording is deleted once it has been read; only the text goes to Claude when you send it.
+
+1. `brew install whisper-cpp`
+2. Choose a model under **Voice** in the menu bar icon. It is downloaded once from Hugging Face, checked, and kept in `~/Library/Application Support/DeskCaptain/voice`.
+3. Click the microphone and allow access when macOS asks.
+
+It works out the language by itself. If it guesses wrong, set `"voice_language"` to a code such as `"en"` in the settings. `"voice_hotkey"` changes the shortcut. On Windows, use the system's own dictation (Win+H) in the panel.
 
 ## What it will not do on its own
 
@@ -81,6 +92,6 @@ This is meant for your own use with your own plan. Anthropic does not let develo
 | `tree.rs` | Turns a window into the text list Claude reads |
 | `guard.rs` | What needs a yes, and what is refused |
 | `takeover.rs` | Decides when your mouse or keyboard takes over |
-| `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `process.rs` (starting Claude Code), `ui.rs` (panel, overlay and icon) |
+| `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `process.rs` (starting Claude Code), `voice.rs` (speech to text, macOS), `ui.rs` (panel, overlay and icon) |
 
 `cargo test` runs the tests. `cargo run -- tool look '{}'` tries a tool from a terminal (debug builds only).

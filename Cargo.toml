@@ -26,6 +26,7 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-quartz-core = "0.3"
 objc2-screen-capture-kit = "0.3"
+objc2-avf-audio = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -30,8 +30,9 @@ cat > "$app/Contents/Info.plist" <<P
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>To let you speak to DeskCaptain instead of typing. Recordings stay on this Mac.</string>
 </dict></plist>
 P
 identity=$(security find-identity -v -p codesigning | awk '/[0-9]+\)/ {print $2; exit}')
-codesign --force --options runtime --sign "${identity:--}" "$app"
+codesign --force --options runtime --entitlements scripts/entitlements.plist --sign "${identity:--}" "$app"
 echo "Built $app"

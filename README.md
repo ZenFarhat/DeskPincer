@@ -59,7 +59,7 @@ cp -R dist/DeskPincer.app /Applications/
 open /Applications/DeskPincer.app
 ```
 
-Then allow DeskPincer in System Settings › Privacy & Security, quit it from the menu bar icon and open it again:
+Then allow DeskPincer in System Settings › Privacy & Security. It notices by itself, and restarts if it has to:
 
 | Permission       | What for                                             |
 | ---------------- | ---------------------------------------------------- |
@@ -73,7 +73,7 @@ DeskPincer [updates itself](#updates). To update a copy you built, quit DeskPinc
 
 Releases are signed ad hoc, which means without a certificate from Apple, and are not notarized. Doing both properly needs a paid Apple Developer ID, about $99 a year. That is why macOS makes you click Open Anyway.
 
-macOS also ties the Accessibility and Screen Recording permissions to the app's signature. An ad-hoc signature is different in every version, so **an update or a rebuild can reset them**. That includes automatic updates: they need no Open Anyway, but afterwards DeskPincer may tell you that a permission is missing. Allow it again in Privacy & Security, then quit and reopen DeskPincer. If the switch is already on, remove DeskPincer from the list with the minus button and add it again.
+macOS also ties the Accessibility and Screen Recording permissions to the app's signature. An ad-hoc signature is different in every version, so **an update or a rebuild can reset them**. That includes automatic updates: they need no Open Anyway, but afterwards DeskPincer may tell you that a permission is missing. Allow it again in Privacy & Security, and DeskPincer carries on by itself. If the switch is already on, remove DeskPincer from the list with the minus button and add it again.
 
 To choose the moment yourself, set [`auto_update`](#settings) to `false`. If you have your own signing certificate, `scripts/bundle.sh` uses it and your permissions survive rebuilds, but an automatic update would replace that copy with an ad-hoc signed one.
 

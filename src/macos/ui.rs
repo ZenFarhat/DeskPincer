@@ -1,6 +1,7 @@
 //! The panel you type in, the overlay that shows what the agent is doing, and the menu bar item.
 //! Everything here runs on the main thread; other threads reach it through `post`.
 
+use super::permissions::{self, Access};
 use crate::agent::Agent;
 use crate::control::{Control, Event, Mark};
 use crate::history::{Entry, History, NOTHING_YET};
@@ -628,24 +629,18 @@ impl Ui {
 
     /// Checks the two macOS permissions, asking for whatever is missing.
     fn permitted(&self) -> bool {
-        let (control, see) = (ax::trusted(), capture::allowed());
-        if control && see {
+        let access = Access::here();
+        if access.complete() {
             return true;
         }
-        if !control {
+        if !access.control {
             ax::request_trust();
         }
-        if !see {
+        if !access.see {
             capture::request_access();
         }
-        let missing = match (control, see) {
-            (false, false) => "Accessibility (to click and type) and Screen Recording (to see)",
-            (false, true) => "Accessibility (to click and type)",
-            _ => "Screen Recording (to see)",
-        };
-        self.handle(Event::Problem(format!(
-            "DeskPincer needs {missing}. Turn it on in System Settings › Privacy & Security, then quit and reopen DeskPincer from the menu bar."
-        )));
+        self.handle(Event::Problem(access.request()));
+        permissions::watch(access);
         false
     }
 

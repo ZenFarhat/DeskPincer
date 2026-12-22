@@ -36,6 +36,11 @@ fn main() -> anyhow::Result<()> {
         println!("{}", update::Version::current());
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if args.get(1).is_some_and(|a| a == "permissions") {
+        platform::permissions::Access::print();
+        return Ok(());
+    }
     platform::prepare();
     match args.get(1).map(String::as_str) {
         Some("mcp-bridge") => mcp::bridge(args.get(2).map(String::as_str).unwrap_or("")),
@@ -74,7 +79,10 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        other => app(update::Opening::from_argument(other)),
+        other => {
+            update::wait_for_predecessor(other);
+            app(update::Opening::from_argument(other))
+        }
     }
 }
 

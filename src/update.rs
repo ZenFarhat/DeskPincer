@@ -233,12 +233,23 @@ pub struct Rest {
     pub visible: bool,
 }
 
+/// Starts the argument of a copy that takes over after a permission was granted. The number of the
+/// process it takes over from follows.
+pub const GRANTED: &str = "--granted=";
+
+/// Waits for the process this one takes over from, if any. Two copies cannot run at once.
+pub fn wait_for_predecessor(argument: Option<&str>) {
+    if let Some(pid) = argument.and_then(|a| a.strip_prefix(GRANTED)).and_then(|p| p.parse().ok()) {
+        within(Duration::from_secs(20), || system::ended(pid));
+    }
+}
+
 /// How the panel opens.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Opening {
     /// Ready to type in.
     Focused,
-    /// After an update, as it was before, and without taking the keyboard from anyone.
+    /// After a restart of our own, without taking the keyboard from anyone.
     Visible,
     Hidden,
 }
@@ -247,6 +258,7 @@ impl Opening {
     pub fn from_argument(argument: Option<&str>) -> Self {
         match argument {
             Some("--updated-visible") => Opening::Visible,
+            Some(a) if a.starts_with(GRANTED) => Opening::Visible,
             Some("--updated-hidden") => Opening::Hidden,
             _ => Opening::Focused,
         }

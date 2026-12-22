@@ -4,6 +4,7 @@ pub mod capture;
 pub mod hooks;
 pub mod input;
 pub mod mic;
+pub mod permissions;
 pub mod process;
 pub mod ui;
 pub mod update;

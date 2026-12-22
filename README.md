@@ -16,16 +16,16 @@ It runs on your Claude subscription, through the Claude Code you already have in
 
 DeskPincer itself runs on your computer, but Claude does not. To decide what to do, Claude has to see your screen, so **screenshots and window text go to Anthropic while it works**.
 
-| | Where it goes |
-|---|---|
-| What you type, or say once it is turned into text | **Sent to Anthropic** |
-| Screenshots of the display with the front window. That is the whole display, including other windows and notifications on it | **Sent to Anthropic** |
-| Text from the front window: its app, title, buttons, fields and what is in them | **Sent to Anthropic** |
-| The sound of your voice | Stays local. Kept in memory while it is turned into text, never saved |
-| Clicks, key presses and the safety checks | Local |
-| Conversation | DeskPincer keeps it in memory only and forgets it when you quit. What was already sent is with Anthropic |
-| Settings and voice models | Local, in the [settings folder](#settings) |
-| Your Claude login | Handled by Claude Code. DeskPincer never sees it |
+|                                                                                                                              | Where it goes                                                                                            |
+| ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| What you type, or say once it is turned into text                                                                            | **Sent to Anthropic**                                                                                    |
+| Screenshots of the display with the front window. That is the whole display, including other windows and notifications on it | **Sent to Anthropic**                                                                                    |
+| Text from the front window: its app, title, buttons, fields and what is in them                                              | **Sent to Anthropic**                                                                                    |
+| The sound of your voice                                                                                                      | Stays local. Kept in memory while it is turned into text, never saved                                    |
+| Clicks, key presses and the safety checks                                                                                    | Local                                                                                                    |
+| Conversation                                                                                                                 | DeskPincer keeps it in memory only and forgets it when you quit. What was already sent is with Anthropic |
+| Settings and voice models                                                                                                    | Local, in the [settings folder](#settings)                                                               |
+| Your Claude login                                                                                                            | Handled by Claude Code. DeskPincer never sees it                                                         |
 
 **When it is sent.** Only while Claude works on something you asked for: each time it looks at the screen, and after each set of actions. DeskPincer takes no screenshots while it is idle. With the microphone on, though, anything it hears counts as a request and starts work.
 
@@ -38,6 +38,14 @@ DeskPincer itself runs on your computer, but Claude does not. To decide what to 
 **Other connections.** Choosing a voice model downloads it once from Hugging Face. On Windows, the speech engine comes from the whisper.cpp page on GitHub the same way. Nothing of yours is sent along. Apps and websites that DeskPincer opens for you use the internet as they always do.
 
 ## Set up on macOS
+
+The quickest way is a prebuilt release. Download `DeskPincer-<version>-macos-arm64.zip` (for Apple silicon) from the [Releases page](https://github.com/ZenFarhat/DeskPincer/releases), unzip it and drag DeskPincer.app into Applications. macOS blocks it the first time, because releases are [not notarized by Apple](#macos-security-prompts):
+
+1. Open DeskPincer once and dismiss the warning.
+2. Open System Settings, go to Privacy & Security and scroll down to the message about DeskPincer.
+3. Click Open Anyway and confirm.
+
+To build it yourself instead, follow the steps below.
 
 You need:
 
@@ -53,13 +61,21 @@ open /Applications/DeskPincer.app
 
 Then allow DeskPincer in System Settings › Privacy & Security, quit it from the menu bar icon and open it again:
 
-| Permission | What for |
-|---|---|
-| Accessibility | To read windows, click and type |
-| Screen Recording | To see the screen |
-| Microphone | Only for voice. macOS asks the first time you use it |
+| Permission       | What for                                             |
+| ---------------- | ---------------------------------------------------- |
+| Accessibility    | To read windows, click and type                      |
+| Screen Recording | To see the screen                                    |
+| Microphone       | Only for voice. macOS asks the first time you use it |
 
-To update, quit DeskPincer, delete the old copy in Applications and run the three commands again.
+DeskPincer [updates itself](#updates). To update a copy you built, quit DeskPincer, delete the old copy in Applications and run the three commands again.
+
+### macOS security prompts
+
+Releases are signed ad hoc, which means without a certificate from Apple, and are not notarized. Doing both properly needs a paid Apple Developer ID, about $99 a year. That is why macOS makes you click Open Anyway.
+
+macOS also ties the Accessibility and Screen Recording permissions to the app's signature. An ad-hoc signature is different in every version, so **an update or a rebuild can reset them**. That includes automatic updates: they need no Open Anyway, but afterwards DeskPincer may tell you that a permission is missing. Allow it again in Privacy & Security, then quit and reopen DeskPincer. If the switch is already on, remove DeskPincer from the list with the minus button and add it again.
+
+To choose the moment yourself, set [`auto_update`](#settings) to `false`. If you have your own signing certificate, `scripts/bundle.sh` uses it and your permissions survive rebuilds, but an automatic update would replace that copy with an ad-hoc signed one.
 
 ## Set up on Windows
 
@@ -78,13 +94,13 @@ It sits in the notification area: click the icon to open the panel, right-click 
 
 ## Use
 
-| | macOS | Windows |
-|---|---|---|
-| Open or hide the panel | Control-Option-Space | Ctrl+Alt+Space |
-| Turn the microphone on or off | Control-Option-V, or the microphone in the panel | Ctrl+Alt+V, or the microphone in the panel |
-| Stop the work | Esc, or Stop | Esc, or Stop |
-| Change model, start a new conversation, quit | Menu bar icon | Right-click the tray icon |
-| See the conversation so far | The arrow in the panel. Select text to copy it | The arrow in the panel. Right-click a message to copy it |
+|                                              | macOS                                            | Windows                                                  |
+| -------------------------------------------- | ------------------------------------------------ | -------------------------------------------------------- |
+| Open or hide the panel                       | Control-Option-Space                             | Ctrl+Alt+Space                                           |
+| Turn the microphone on or off                | Control-Option-V, or the microphone in the panel | Ctrl+Alt+V, or the microphone in the panel               |
+| Stop the work                                | Esc, or Stop                                     | Esc, or Stop                                             |
+| Change model, start a new conversation, quit | Menu bar icon                                    | Right-click the tray icon                                |
+| See the conversation so far                  | The arrow in the panel. Select text to copy it   | The arrow in the panel. Right-click a message to copy it |
 
 An amber edge around the screen means it has the mouse. You share one pointer, so moving the mouse can knock a click off target, but does not stop the work unless you turn on [`takeover`](#settings).
 
@@ -93,11 +109,11 @@ An amber edge around the screen means it has the mouse. You share one pointer, s
 1. On a Mac, run `brew install whisper-cpp`. On Windows there is nothing to install; the next step also downloads the speech engine.
 2. Choose a model under **Voice** in the icon's menu:
 
-   | Model | Download | |
-   |---|---|---|
-   | Whisper Large Turbo | 574 MB | Very accurate. Recommended on a Mac |
-   | Whisper Large | 1.1 GB | Most accurate, slow |
-   | Whisper Small | 190 MB | Fastest, but more likely to mishear names. Recommended on Windows |
+   | Model               | Download |                                                                   |
+   | ------------------- | -------- | ----------------------------------------------------------------- |
+   | Whisper Large Turbo | 574 MB   | Very accurate. Recommended on a Mac                               |
+   | Whisper Large       | 1.1 GB   | Most accurate, slow                                               |
+   | Whisper Small       | 190 MB   | Fastest, but more likely to mishear names. Recommended on Windows |
 
 3. Click the microphone and just talk.
 
@@ -121,25 +137,25 @@ These rules are a safety net, not a guarantee. They go by the names on screen, s
 
 ## Settings
 
-| System | File |
-|---|---|
-| macOS | `~/Library/Application Support/DeskPincer/settings.json` |
-| Windows | `%APPDATA%\DeskPincer\settings.json` |
+| System  | File                                                     |
+| ------- | -------------------------------------------------------- |
+| macOS   | `~/Library/Application Support/DeskPincer/settings.json` |
+| Windows | `%APPDATA%\DeskPincer\settings.json`                     |
 
 The file appears once you choose a model in the menu; you can also create it yourself. Every setting is optional. Quit and reopen to apply changes.
 
-| Setting | Default | |
-|---|---|---|
-| `model` | `"sonnet"` | `"sonnet"`, `"opus"` or `"haiku"`. Also in the menu |
-| `effort` | `"medium"` | `"low"` is quicker, `"high"` makes fewer mistakes |
-| `hotkey` | `"ctrl+alt+Space"` | Opens or hides the panel |
-| `takeover` | `false` | `true` stops the work whenever you move the mouse, click or type |
-| `auto_update` | `true` | `false` stops DeskPincer from [updating itself](#updates) |
-| `claude_path` | | Where Claude Code is, if DeskPincer cannot find it |
-| `voice_model` | | `"turbo"`, `"large"` or `"small"`. Choose it in the menu, which also downloads it |
-| `voice_hotkey` | `"ctrl+alt+KeyV"` | Turns the microphone on or off |
-| `whisper_path` | | Another `whisper-server` to use for voice |
-| `voice_language` | `"auto"` | A code such as `"en"`, if it guesses your language wrong. Also a little faster |
+| Setting          | Default            |                                                                                   |
+| ---------------- | ------------------ | --------------------------------------------------------------------------------- |
+| `model`          | `"sonnet"`         | `"sonnet"`, `"opus"` or `"haiku"`. Also in the menu                               |
+| `effort`         | `"medium"`         | `"low"` is quicker, `"high"` makes fewer mistakes                                 |
+| `hotkey`         | `"ctrl+alt+Space"` | Opens or hides the panel                                                          |
+| `takeover`       | `false`            | `true` stops the work whenever you move the mouse, click or type                  |
+| `auto_update`    | `true`             | `false` stops DeskPincer from [updating itself](#updates)                         |
+| `claude_path`    |                    | Where Claude Code is, if DeskPincer cannot find it                                |
+| `voice_model`    |                    | `"turbo"`, `"large"` or `"small"`. Choose it in the menu, which also downloads it |
+| `voice_hotkey`   | `"ctrl+alt+KeyV"`  | Turns the microphone on or off                                                    |
+| `whisper_path`   |                    | Another `whisper-server` to use for voice                                         |
+| `voice_language` | `"auto"`           | A code such as `"en"`, if it guesses your language wrong. Also a little faster    |
 
 If the file has a mistake in it, DeskPincer says so, uses the defaults and keeps a copy in `settings.broken.json`.
 
@@ -166,22 +182,26 @@ It needs to be able to change the folder the app is in, which is normally Applic
 
 This is meant for your own use with your own plan. Anthropic does not let developers offer Claude.ai login in their apps or route other people's requests through subscription plans; a product would need API keys. See [Claude Code's legal page](https://code.claude.com/docs/en/legal-and-compliance).
 
+## Contributing
+
+Contributions are welcome. The `master` branch is protected, so changes go in through a pull request: fork the repository, make your change on a branch and open a PR. A maintainer has to approve any workflows that run on your first PR. Please report security problems privately through the repository's Security tab rather than in a public issue.
+
 ## Code
 
-| File | Job |
-|---|---|
-| `agent.rs` | Starts Claude Code and exchanges messages with it |
-| `mcp.rs` | Offers the tools to Claude Code, and only to the copy it started |
-| `desktop.rs` | The three tools |
-| `tree.rs` | Turns a window into the text list Claude reads |
-| `voice.rs` | Turns speech into text |
-| `talk.rs` | What the panel does with the microphone |
-| `history.rs` | The conversation so far |
-| `guard.rs` | What needs a yes, and what is refused |
-| `control.rs` | Stopping, pausing and asking, shared by all the others |
-| `settings.rs` | The settings file |
-| `takeover.rs` | Decides when your mouse or keyboard takes over |
-| `update.rs` | Installs new releases |
+| File                 | Job                                                                                                                                                                                                                                                                                                 |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent.rs`           | Starts Claude Code and exchanges messages with it                                                                                                                                                                                                                                                   |
+| `mcp.rs`             | Offers the tools to Claude Code, and only to the copy it started                                                                                                                                                                                                                                    |
+| `desktop.rs`         | The three tools                                                                                                                                                                                                                                                                                     |
+| `tree.rs`            | Turns a window into the text list Claude reads                                                                                                                                                                                                                                                      |
+| `voice.rs`           | Turns speech into text                                                                                                                                                                                                                                                                              |
+| `talk.rs`            | What the panel does with the microphone                                                                                                                                                                                                                                                             |
+| `history.rs`         | The conversation so far                                                                                                                                                                                                                                                                             |
+| `guard.rs`           | What needs a yes, and what is refused                                                                                                                                                                                                                                                               |
+| `control.rs`         | Stopping, pausing and asking, shared by all the others                                                                                                                                                                                                                                              |
+| `settings.rs`        | The settings file                                                                                                                                                                                                                                                                                   |
+| `takeover.rs`        | Decides when your mouse or keyboard takes over                                                                                                                                                                                                                                                      |
+| `update.rs`          | Installs new releases                                                                                                                                                                                                                                                                               |
 | `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `mic.rs` (microphone), `process.rs` (starting Claude Code and the speech engine), `ui.rs` (panel, overlay and icon) |
 
 `cargo test` runs the tests. `cargo run -- tool look '{}'` tries a tool from a terminal. This works in debug builds only, and saves its screenshot in the temporary folder.

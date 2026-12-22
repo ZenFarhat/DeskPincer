@@ -56,10 +56,8 @@ struct Session {
 struct State {
     session: Option<Session>,
     serial: u64,
-    /// An interrupt was sent and Claude has not confirmed it yet.
-    stopping: bool,
-    /// Written by the user while stopping.
-    queued: Option<String>,
+    /// The run that was interrupted, until Claude confirms that it stopped.
+    stopping: Option<u64>,
 }
 
 pub struct Agent {
@@ -68,6 +66,9 @@ pub struct Agent {
     socket: PathBuf,
     pub claude_pid: Arc<AtomicU32>,
     state: Mutex<State>,
+    /// Messages not handed to Claude yet, because it is still starting or stopping.
+    /// Locked only for a moment, unlike `state`. Lock `state` first when both are needed.
+    waiting: Mutex<Vec<String>>,
 }
 
 fn command(claude: &PathBuf) -> Command {
@@ -84,7 +85,7 @@ fn command(claude: &PathBuf) -> Command {
 
 impl Agent {
     pub fn new(ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, socket: PathBuf) -> Arc<Self> {
-        Arc::new(Agent { ctl, settings, socket, claude_pid: Arc::new(AtomicU32::new(0)), state: Mutex::default() })
+        Arc::new(Agent { ctl, settings, socket, claude_pid: Arc::new(AtomicU32::new(0)), state: Mutex::default(), waiting: Mutex::default() })
     }
 
     /// Reports the signed-in plan, and starts Claude so that the first request is quick.
@@ -160,52 +161,86 @@ impl Agent {
 
     pub fn send(self: &Arc<Self>, text: String) {
         self.ctl.emit(Event::Working("Thinking".into()));
+        self.waiting.lock().unwrap().push(text);
         let me = self.clone();
         std::thread::spawn(move || {
             let mut state = me.state.lock().unwrap();
-            if state.stopping {
-                state.queued = Some(text);
-                return;
-            }
-            if let Err(e) = me.deliver(&mut state, &text) {
-                me.ctl.busy.store(false, SeqCst);
-                me.ctl.emit(Event::Problem(e.to_string()));
+            // While stopping, `resume` delivers it.
+            if state.stopping.is_none() {
+                me.deliver(&mut state);
             }
         });
     }
 
-    fn deliver(self: &Arc<Self>, state: &mut State, text: &str) -> Result<()> {
+    /// Hands Claude everything the user wrote, in order, starting it if needed.
+    fn deliver(self: &Arc<Self>, state: &mut State) {
+        if let Err(e) = self.try_deliver(state) {
+            self.waiting.lock().unwrap().clear();
+            self.ctl.busy.store(false, SeqCst);
+            self.ctl.emit(Event::Problem(e.to_string()));
+        }
+    }
+
+    fn try_deliver(self: &Arc<Self>, state: &mut State) -> Result<()> {
+        if self.waiting.lock().unwrap().is_empty() {
+            return Ok(());
+        }
         if state.session.is_none() {
             let claude = find_claude(&self.settings.lock().unwrap().clone())?;
             self.start(state, claude)?;
         }
-        if !self.ctl.busy.swap(true, SeqCst) {
-            self.ctl.release();
+        let texts = {
+            // Under this lock a stop comes either before, and leaves nothing to send, or after, and finds us busy.
+            let mut waiting = self.waiting.lock().unwrap();
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            if !self.ctl.busy.swap(true, SeqCst) {
+                self.ctl.release();
+            }
+            std::mem::take(&mut *waiting)
+        };
+        let stdin = &mut state.session.as_mut().unwrap().stdin;
+        for text in texts {
+            let message = json!({"type": "user", "message": {"role": "user", "content": text}});
+            writeln!(stdin, "{message}").context("Claude Code stopped. Please try again.")?;
         }
-        let message = json!({"type": "user", "message": {"role": "user", "content": text}});
-        writeln!(state.session.as_mut().unwrap().stdin, "{message}").context("Claude Code stopped. Please try again.")
+        Ok(())
     }
 
     /// Stops the current work. Actions end immediately, before Claude even hears about it.
     pub fn stop(self: &Arc<Self>, why: &str) {
-        if !self.ctl.busy.swap(false, SeqCst) {
-            return;
-        }
-        self.ctl.halt();
+        let run = {
+            let mut waiting = self.waiting.lock().unwrap();
+            let unsent = !std::mem::take(&mut *waiting).is_empty();
+            if !self.ctl.busy.swap(false, SeqCst) {
+                if unsent {
+                    self.ctl.emit(Event::Stopped(why.into()));
+                }
+                return;
+            }
+            self.ctl.halt();
+            self.ctl.run_id()
+        };
         self.ctl.emit(Event::Stopped(why.into()));
         let me = self.clone();
         std::thread::spawn(move || {
             let serial = {
                 let mut state = me.state.lock().unwrap();
-                state.stopping = true;
-                let Some(session) = state.session.as_mut() else { return };
-                let interrupt = json!({"type": "control_request", "request_id": format!("stop-{}", me.ctl.run_id()), "request": {"subtype": "interrupt"}});
+                let Some(session) = state.session.as_mut() else {
+                    // Claude ended by itself just now, so nobody will confirm.
+                    me.resume(&mut state);
+                    return;
+                };
+                let interrupt = json!({"type": "control_request", "request_id": format!("stop-{run}"), "request": {"subtype": "interrupt"}});
                 let _ = writeln!(session.stdin, "{interrupt}");
-                session.serial
+                let serial = session.serial;
+                state.stopping = Some(run);
+                serial
             };
             std::thread::sleep(Duration::from_secs(5));
             let mut state = me.state.lock().unwrap();
-            if state.stopping {
+            if state.stopping == Some(run) {
                 // Claude never confirmed. End the process; `ended` tidies up.
                 if let Some(s) = state.session.as_mut().filter(|s| s.serial == serial) {
                     s.leash.end(&mut s.child);
@@ -216,6 +251,7 @@ impl Agent {
 
     /// Forgets the conversation. Also how a new model choice takes effect.
     pub fn reset(self: &Arc<Self>) {
+        self.waiting.lock().unwrap().clear();
         if self.ctl.busy.swap(false, SeqCst) {
             self.ctl.halt();
         }
@@ -225,8 +261,7 @@ impl Agent {
                 s.leash.end(&mut s.child);
                 let _ = s.child.wait();
             }
-            state.stopping = false;
-            state.queued = None;
+            state.stopping = None;
         }
         self.ctl.release();
         self.ctl.emit(Event::Reply(String::new()));
@@ -248,7 +283,7 @@ impl Agent {
             return;
         }
         match m["type"].as_str() {
-            Some("assistant") if !state.stopping => {
+            Some("assistant") if state.stopping.is_none() => {
                 // A message sent mid-task can start a second turn right after the first one ended.
                 self.ctl.busy.store(true, SeqCst);
                 for block in m["message"]["content"].as_array().into_iter().flatten() {
@@ -258,7 +293,7 @@ impl Agent {
                 }
             }
             Some("result") => {
-                if state.stopping {
+                if state.stopping.is_some() {
                     self.resume(&mut state);
                     return;
                 }
@@ -277,13 +312,9 @@ impl Agent {
 
     /// The stop is complete: allow actions again and send what the user wrote meanwhile.
     fn resume(self: &Arc<Self>, state: &mut State) {
-        state.stopping = false;
+        state.stopping = None;
         self.ctl.release();
-        if let Some(text) = state.queued.take() {
-            if let Err(e) = self.deliver(state, &text) {
-                self.ctl.emit(Event::Problem(e.to_string()));
-            }
-        }
+        self.deliver(state);
     }
 
     fn ended(self: &Arc<Self>, serial: u64, errors: String) {
@@ -294,11 +325,83 @@ impl Agent {
         if let Some(mut s) = state.session.take() {
             let _ = s.child.wait();
         }
-        if state.stopping {
+        if state.stopping.is_some() {
             self.resume(&mut state);
         } else if self.ctl.busy.swap(false, SeqCst) {
             let detail = errors.trim().lines().last().unwrap_or("no details given").to_string();
             self.ctl.emit(Event::Problem(format!("Claude Code stopped unexpectedly: {detail}")));
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    /// Stands in for Claude Code: logs what it is sent, and takes a moment to confirm an interrupt.
+    const FAKE: &str = r#"#!/bin/sh
+while read -r line; do
+  echo "$line" >> "$0.log"
+  case "$line" in *interrupt*) sleep 0.4; echo '{"type":"result"}';; esac
+done
+"#;
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(4);
+        while !done() {
+            assert!(Instant::now() < end, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn messages_survive_a_stop_in_order_unless_stopped_too() {
+        let dir = std::env::temp_dir().join(format!("deskcaptain-agent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("claude");
+        std::fs::write(&fake, FAKE).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = || std::fs::read_to_string(dir.join("claude.log")).unwrap_or_default();
+
+        let ctl = Arc::new(Control::new(|_| {}));
+        let settings = Settings { claude_path: Some(fake.clone()), ..Default::default() };
+        let agent = Agent::new(ctl.clone(), Arc::new(Mutex::new(settings)), dir.join("sock"));
+        let stopping = || agent.state.lock().unwrap().stopping.is_some();
+
+        agent.send("one".into());
+        until("the first message", || log().contains("one"));
+        agent.stop("Stopped.");
+        assert!(ctl.halted());
+        until("the interrupt", stopping);
+        agent.send("two".into());
+        agent.send("three".into());
+        until("both messages", || log().contains("three"));
+        let text = log();
+        assert!(text.find("interrupt") < text.find("two") && text.find("two") < text.find("three"));
+        assert!(ctl.busy.load(SeqCst) && !ctl.halted());
+
+        // A second stop also drops what was still waiting.
+        agent.stop("Stopped.");
+        until("the second interrupt", stopping);
+        agent.send("four".into());
+        agent.stop("Stopped.");
+        until("the second stop", || !stopping());
+        assert!(!ctl.busy.load(SeqCst) && !ctl.halted());
+
+        // Stopping just as Claude ends by itself must not leave us waiting forever.
+        ctl.busy.store(true, SeqCst);
+        let mut session = agent.state.lock().unwrap().session.take().unwrap();
+        session.leash.end(&mut session.child);
+        let _ = session.child.wait();
+        agent.stop("Stopped.");
+        until("actions to be allowed again", || !ctl.halted());
+        agent.send("five".into());
+        until("a fresh start", || log().contains("five"));
+        assert!(!log().contains("four"));
+
+        agent.shut_down();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

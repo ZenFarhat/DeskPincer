@@ -72,6 +72,10 @@ impl Control {
         self.run.load(SeqCst)
     }
 
+    pub fn halted(&self) -> bool {
+        self.halted.load(SeqCst)
+    }
+
     pub fn live(&self, run: u64) -> bool {
         !self.halted.load(SeqCst) && self.run_id() == run
     }
@@ -110,6 +114,11 @@ impl Control {
     pub fn confirm(&self, question: &str, patience: Duration) -> bool {
         let (tx, rx) = channel();
         *self.answer.lock().unwrap() = Some(tx);
+        // A stop just before this line found nobody to answer.
+        if self.halted() {
+            *self.answer.lock().unwrap() = None;
+            return false;
+        }
         self.confirming.store(true, SeqCst);
         self.emit(Event::Confirm(question.into()));
         let yes = rx.recv_timeout(patience).unwrap_or(false);
@@ -148,6 +157,15 @@ mod tests {
         // Releasing lets new runs start, but never revives the old one.
         c.release();
         assert!(!c.live(run) && c.live(c.run_id()));
+    }
+
+    #[test]
+    fn nothing_is_asked_after_a_stop() {
+        let c = Control::new(|_| panic!("no question should be shown"));
+        c.halt();
+        let start = Instant::now();
+        assert!(!c.confirm("Send?", Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

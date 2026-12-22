@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,12 +30,51 @@ impl Settings {
         Ok(dir)
     }
 
-    pub fn load() -> Self {
-        let read = || -> Result<Self> { Ok(serde_json::from_slice(&std::fs::read(Self::folder()?.join("settings.json"))?)?) };
-        read().unwrap_or_default()
+    /// The settings, and what to tell the user if their file could not be used.
+    pub fn load() -> (Self, Option<String>) {
+        match Self::folder() {
+            Ok(dir) => Self::load_from(&dir),
+            Err(e) => (Self::default(), Some(format!("The settings folder is not available ({e}). Using the defaults."))),
+        }
+    }
+
+    fn load_from(dir: &Path) -> (Self, Option<String>) {
+        let file = dir.join("settings.json");
+        let problem = match std::fs::read(&file) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(settings) => return (settings, None),
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => e.to_string(),
+        };
+        // Choosing a model writes the file again, which must not cost the user what they wrote.
+        let _ = std::fs::copy(&file, dir.join("settings.broken.json"));
+        (Self::default(), Some(format!("settings.json has a mistake ({problem}). Using the defaults. A copy is in settings.broken.json.")))
     }
 
     pub fn save(&self) -> Result<()> {
         Ok(std::fs::write(Self::folder()?.join("settings.json"), serde_json::to_vec_pretty(self)?)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broken_file_is_reported_and_kept() {
+        let dir = std::env::temp_dir().join(format!("deskcaptain-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Settings::load_from(&dir).1.is_none(), "a missing file is normal");
+        std::fs::write(dir.join("settings.json"), r#"{"model": "opus"}"#).unwrap();
+        let (settings, note) = Settings::load_from(&dir);
+        assert!(settings.model == "opus" && settings.effort == "medium" && note.is_none());
+        let broken = r#"{"model": "opus",}"#;
+        std::fs::write(dir.join("settings.json"), broken).unwrap();
+        let (settings, note) = Settings::load_from(&dir);
+        assert!(settings.model == "sonnet" && note.is_some());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.broken.json")).unwrap(), broken);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

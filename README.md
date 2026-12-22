@@ -58,7 +58,7 @@ While it works, screenshots and window text go to Anthropic through Claude Code,
 { "model": "sonnet", "effort": "medium", "hotkey": "ctrl+alt+Space", "takeover": false }
 ```
 
-Add `"claude_path"` if Claude Code is somewhere unusual. `"effort"` can be `low`, `medium` or `high`: lower is quicker, higher makes fewer mistakes. Set `"takeover"` to `true` to stop it whenever you move the mouse, click or type. Quit and reopen to apply changes.
+Add `"claude_path"` if Claude Code is somewhere unusual. `"effort"` can be `low`, `medium` or `high`: lower is quicker, higher makes fewer mistakes. Set `"takeover"` to `true` to stop it whenever you move the mouse, click or type. Quit and reopen to apply changes. If the file has a mistake in it, DeskCaptain says so, uses the defaults and keeps a copy in `settings.broken.json`.
 
 ## Known limits
 

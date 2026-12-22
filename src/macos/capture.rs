@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use block2::RcBlock;
+use core_graphics::display::CGDisplay;
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use objc2::rc::Retained;
 use objc2::AnyThread;
@@ -70,6 +71,21 @@ fn describe(error: *mut NSError) -> String {
     unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()).unwrap_or_else(|| "unknown error".into())
 }
 
+/// Size in pixels of a picture of this area.
+fn fit(area: CGRect, max_scale: f64) -> (usize, usize) {
+    let scale = (MAX_SIDE / area.size.width.max(area.size.height)).min(max_scale);
+    ((area.size.width * scale).round() as usize, (area.size.height * scale).round() as usize)
+}
+
+/// What a full screenshot of the display that contains `near` would cover, without taking one.
+pub fn measure(near: CGPoint) -> Result<Shot> {
+    let displays = CGDisplay::active_displays().map_err(|e| anyhow!("Could not list the displays ({e})"))?;
+    let areas: Vec<CGRect> = displays.into_iter().map(|id| CGDisplay::new(id).bounds()).collect();
+    let area = *areas.iter().find(|a| a.contains(&near)).or(areas.first()).ok_or_else(|| anyhow!("No display found"))?;
+    let (width, height) = fit(area, 1.0);
+    Ok(Shot { jpeg: vec![], width, height, area })
+}
+
 /// Captures the display that contains `near`, or only `region` of it (global points).
 pub fn capture(near: CGPoint, region: Option<CGRect>) -> Result<Shot> {
     let content = content()?;
@@ -105,9 +121,9 @@ pub fn capture(near: CGPoint, region: Option<CGRect>) -> Result<Shot> {
             area = r;
             max_scale = 2.0;
         }
-        let scale = (MAX_SIDE / area.size.width.max(area.size.height)).min(max_scale);
-        config.setWidth((area.size.width * scale).round() as usize);
-        config.setHeight((area.size.height * scale).round() as usize);
+        let (width, height) = fit(area, max_scale);
+        config.setWidth(width);
+        config.setHeight(height);
         config.setShowsCursor(true);
 
         let (tx, rx) = mpsc::channel();

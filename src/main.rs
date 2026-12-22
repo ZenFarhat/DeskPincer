@@ -26,7 +26,6 @@ use control::Control;
 use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
-    #[cfg(windows)]
     platform::prepare();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -73,7 +72,8 @@ fn app() -> anyhow::Result<()> {
     use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     use std::sync::Mutex;
 
-    let settings = Arc::new(Mutex::new(settings::Settings::load()));
+    let (settings, settings_note) = settings::Settings::load();
+    let settings = Arc::new(Mutex::new(settings));
     let ctl = Arc::new(Control::new(ui::post));
     ctl.takeover.store(settings.lock().unwrap().takeover, std::sync::atomic::Ordering::SeqCst);
     let socket = mcp::socket_path();
@@ -99,7 +99,8 @@ fn app() -> anyhow::Result<()> {
             ui::toggle();
         }
     }));
-    let note = registered.err().map(|e| format!("The shortcut {wanted} is not available ({e}). Click the DeskCaptain icon instead."));
-    ui::run(agent, ctl, settings, note);
+    let hotkey_note = registered.err().map(|e| format!("The shortcut {wanted} is not available ({e}). Click the DeskCaptain icon instead."));
+    let notes: Vec<String> = settings_note.into_iter().chain(hotkey_note).collect();
+    ui::run(agent, ctl, settings, (!notes.is_empty()).then(|| notes.join("\n")));
     Ok(())
 }

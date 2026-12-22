@@ -228,6 +228,10 @@ impl Desktop {
     /// Runs a tool and returns an MCP tool result.
     pub fn call(&self, name: &str, args: Value) -> Value {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        // Claude may still ask for things until it hears about the stop.
+        if self.ctl.halted() {
+            return json!({"content": [text("The user stopped this.")], "isError": true});
+        }
         let result = match name {
             "look" => serde_json::from_value(args).map_err(Into::into).and_then(|a| self.look(&mut seen, a)),
             "act" => serde_json::from_value(args).map_err(Into::into).and_then(|a| self.act(&mut seen, a)),
@@ -273,8 +277,8 @@ impl Desktop {
             }
             Tree { items, truncated }
         });
-        // Positions in the text list need a screenshot's scale even when the picture itself is not sent.
-        let shot = capture::capture(place, None);
+        // Positions in the text list use a screenshot's scale even when no picture is taken.
+        let shot = if screenshot { capture::capture(place, None) } else { capture::measure(place) };
         let tree = reader.join().ok();
         let shot = shot?;
 
@@ -345,17 +349,12 @@ impl Desktop {
     fn clear_mouse(&self, run: u64, seen: &Seen, at: Spot, risk: &Option<String>, judge: impl Fn(&Target) -> Verdict) -> Result<Point> {
         let p = self.locate(seen, at)?;
         let before = mouse_target(p)?;
-        if let Some(el) = at.element.and_then(|id| seen.elements.get(&id)) {
+        let mut verdict = judge(&before);
+        if let (Verdict::Go, Some(el)) = (&verdict, at.element.and_then(|id| seen.elements.get(&id))) {
             // The element's own name counts too, in case the hit test lands on an unnamed child.
-            let mut own = before.clone();
-            own.label = tree::control_label(el);
-            own.role = el.role();
-            if let (Verdict::Go, v @ Verdict::Ask(_)) = (judge(&before), judge(&own)) {
-                self.clear(run, v, risk)?;
-                return self.locate(seen, at);
-            }
+            verdict = judge(&Target { label: tree::control_label(el), role: el.role(), ..before.clone() });
         }
-        if self.clear(run, judge(&before), risk)? {
+        if self.clear(run, verdict, risk)? {
             let again = self.locate(seen, at)?;
             if mouse_target(again)? != before {
                 bail!("The screen changed while waiting for the user. Look again.");
@@ -376,7 +375,11 @@ impl Desktop {
         Ok(())
     }
 
-    fn with_mouse(&self, p: Point, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn with_mouse(&self, run: u64, p: Point, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        // Finding the target can take a while in a slow app; the user may have stopped us since.
+        if !self.ctl.live(run) {
+            bail!("Stopped.");
+        }
         self.ctl.emit(Event::Pointer(p.x, p.y));
         let covered = self.ctl.panel_frame.lock().unwrap().is_some_and(|r| r.contains(&p));
         if covered {
@@ -422,7 +425,12 @@ impl Desktop {
     fn step(&self, run: u64, seen: &Seen, step: &Step) -> Result<()> {
         let ctl = &self.ctl;
         let risk = &step.risk;
-        let say = |s: String| ctl.emit(Event::Working(s));
+        // Once stopped, the panel must not go back to saying that it is working.
+        let say = |s: String| {
+            if ctl.live(run) {
+                ctl.emit(Event::Working(s))
+            }
+        };
         match &step.action {
             Action::Click { at, right, count, hold } => {
                 let p = self.clear_mouse(run, seen, *at, risk, guard::click)?;
@@ -432,26 +440,35 @@ impl Desktop {
                 }
                 let name = mouse_target(p).map(|t| tree::clip(&t.label, 40)).unwrap_or_default();
                 say(if name.is_empty() { "Clicking".into() } else { format!("Clicking “{name}”") });
-                self.with_mouse(p, || input::click(p, *right, count.unwrap_or(1), flags))
+                self.with_mouse(run, p, || input::click(p, *right, count.unwrap_or(1), flags))
             }
             Action::Hover { at } => {
                 let p = self.locate(seen, *at)?;
-                self.with_mouse(p, || input::move_to(p))
+                self.with_mouse(run, p, || input::move_to(p))
             }
             Action::Fill { at, text } => {
                 let p = self.clear_mouse(run, seen, *at, &None, guard::click)?;
-                self.with_mouse(p, || input::click(p, false, 1, Mods::empty()))?;
-                ctl.wait(run, Duration::from_millis(120));
+                self.with_mouse(run, p, || input::click(p, false, 1, Mods::empty()))?;
+                if !ctl.wait(run, Duration::from_millis(120)) {
+                    bail!("Stopped.");
+                }
                 self.wait_for_keyboard(run)?;
                 let (t, focused) = keyboard_target()?;
                 if !matches!(t.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField") {
                     bail!("Clicking there did not put the cursor in a text field.");
                 }
-                self.clear(run, guard::type_text(&t, text), risk)?;
+                if self.clear(run, guard::type_text(&t, text), risk)? && keyboard_target()?.0 != t {
+                    bail!("The cursor moved while waiting for the user. Look again.");
+                }
                 say("Filling in a field".into());
                 // Select all is safe only inside the field, which the role check above established.
+                if !ctl.live(run) {
+                    bail!("Stopped.");
+                }
                 input::press(&input::parse_combo(input::SELECT_ALL)?)?;
-                ctl.wait(run, Duration::from_millis(30));
+                if !ctl.wait(run, Duration::from_millis(30)) {
+                    bail!("Stopped.");
+                }
                 if let Some(field) = &focused {
                     field.select_all();
                 }
@@ -496,7 +513,7 @@ impl Desktop {
                     self.locate(seen, *at)?
                 };
                 say("Scrolling".into());
-                self.with_mouse(p, || input::scroll(p, *down, *right))
+                self.with_mouse(run, p, || input::scroll(p, *down, *right))
             }
             Action::Drag { at, to_element, to_x, to_y } => {
                 let to = self.locate(seen, Spot { element: *to_element, x: *to_x, y: *to_y })?;
@@ -508,7 +525,7 @@ impl Desktop {
                     refuse => refuse,
                 })?;
                 say("Dragging".into());
-                self.with_mouse(from, || input::drag(from, to))
+                self.with_mouse(run, from, || input::drag(from, to))
             }
             Action::Menu { path } => {
                 let app = apps::front()?;

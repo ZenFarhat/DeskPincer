@@ -263,7 +263,7 @@ struct Ui {
     account: RefCell<String>,
 }
 
-pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, hotkey_note: Option<String>) {
+pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, startup_note: Option<String>) {
     let ui = match Ui::build(agent.clone(), ctl, settings) {
         Ok(ui) => ui,
         Err(e) => {
@@ -282,7 +282,7 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
         ui.place();
         ui.arrange();
         ui.show();
-        if let Some(note) = hotkey_note {
+        if let Some(note) = startup_note {
             ui.handle(Event::Problem(note));
         }
     });

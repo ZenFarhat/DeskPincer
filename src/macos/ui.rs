@@ -208,7 +208,7 @@ fn ink() -> Retained<NSColor> {
 }
 
 fn cg(color: &NSColor) -> Retained<CGColor> {
-    color.CGColor().into()
+    color.CGColor()
 }
 
 fn without_animation(f: impl FnOnce()) {
@@ -218,7 +218,7 @@ fn without_animation(f: impl FnOnce()) {
     CATransaction::commit();
 }
 
-pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, hotkey_note: Option<String>) {
+pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, startup_note: Option<String>) {
     let mtm = MainThreadMarker::new().expect("the UI must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -228,7 +228,7 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
         let ui = cell.get().unwrap();
         ui.show();
         if ui.permitted() {
-            if let Some(note) = hotkey_note {
+            if let Some(note) = startup_note {
                 ui.handle(Event::Problem(note));
             }
         }
@@ -473,6 +473,7 @@ impl Ui {
         self.panel.makeKeyAndOrderFront(None);
         self.panel.orderFrontRegardless();
         self.panel.makeFirstResponder(Some(&self.input));
+        self.publish_frame();
     }
 
     /// Stays visible but hands the keyboard back to the app underneath.
@@ -484,6 +485,7 @@ impl Ui {
 
     fn hide(&self) {
         self.panel.orderOut(None);
+        self.publish_frame();
         self.show_marks(vec![]);
     }
 
@@ -706,7 +708,7 @@ impl Ui {
                 self.ring.setHidden(true);
                 self.border.setHidden(true);
             });
-            if unsafe { self.marks.sublayers() }.map_or(true, |l| l.count() == 0) {
+            if unsafe { self.marks.sublayers() }.is_none_or(|l| l.count() == 0) {
                 self.overlay.orderOut(None);
             }
         }

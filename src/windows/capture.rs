@@ -49,12 +49,27 @@ pub fn display(near: Point) -> Rect {
     }
 }
 
+/// Scale and size in pixels of a picture of this area.
+fn fit(area: Rect, max_scale: f64) -> (f64, i32, i32) {
+    let scale = (MAX_SIDE / area.size.width.max(area.size.height)).min(max_scale);
+    (scale, (area.size.width * scale).round() as i32, (area.size.height * scale).round() as i32)
+}
+
+/// What a full screenshot of the display that contains `near` would cover, without taking one.
+pub fn measure(near: Point) -> Result<Shot> {
+    let area = display(near);
+    let (_, width, height) = fit(area, 1.0);
+    if width < 1 || height < 1 {
+        bail!("No display found.");
+    }
+    Ok(Shot { jpeg: vec![], width: width as usize, height: height as usize, area })
+}
+
 /// Captures the display that contains `near`, or only `region` of it (screen pixels).
 pub fn capture(near: Point, region: Option<Rect>) -> Result<Shot> {
     let area = region.unwrap_or_else(|| display(near));
     let max_scale = if region.is_some() { 2.0 } else { 1.0 };
-    let scale = (MAX_SIDE / area.size.width.max(area.size.height)).min(max_scale);
-    let (width, height) = ((area.size.width * scale).round() as i32, (area.size.height * scale).round() as i32);
+    let (scale, width, height) = fit(area, max_scale);
     if width < 1 || height < 1 {
         bail!("That area is too small to capture.");
     }

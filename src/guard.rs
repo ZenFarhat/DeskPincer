@@ -36,10 +36,9 @@ const RISKY: &[&str] = &[
 ];
 const RISKY_PHRASES: &[&str] =
     &["place order", "check out", "sign out", "log out", "empty bin", "empty trash", "move to bin", "don't save", "shut down", "restart", "turn off"];
-/// Names that contain a risky word but only open something or show a list.
+/// Phrases that contain a risky word but only open something or show a list. The rest of the name still counts.
 const HARMLESS: &[&str] = &[
-    "sent", "order history", "your orders", "sort order", "order by", "remove filter", "bookmarks", "address book", "post office",
-    "call history", "share price",
+    "order history", "sort order", "order by", "remove filter", "address book", "post office", "call history", "share price",
 ];
 
 const MESSAGING: &[&str] = &[
@@ -74,9 +73,10 @@ const WINDOWS_SHELL: &[&str] = &["explorer.exe", "searchhost.exe", "searchapp.ex
 const WINDOWS_SETTINGS: &str = "systemsettings.exe";
 
 fn risky_word(label: &str) -> Option<&'static str> {
-    let l = label.to_lowercase().replace('’', "'");
-    if HARMLESS.iter().any(|h| l.contains(h)) {
-        return None;
+    let mut l = format!(" {}", label.to_lowercase().replace('’', "'"));
+    // The leading space keeps these to the start of a word.
+    for h in HARMLESS {
+        l = l.replace(&format!(" {h}"), " ");
     }
     if let Some(p) = RISKY_PHRASES.iter().find(|p| l.contains(*p)) {
         return Some(p);
@@ -112,10 +112,8 @@ pub fn click(t: &Target) -> Verdict {
     }
     // Long names are content, such as a mail subject that happens to contain "order".
     let is_button = matches!(t.role.as_str(), "AXButton" | "AXMenuItem" | "AXMenuButton" | "AXPopUpButton");
-    if is_button || t.label.chars().count() <= 40 {
-        if risky_word(&t.label).is_some() {
-            return Verdict::Ask(format!("Click “{}” in {}", short(&t.label), t.app));
-        }
+    if (is_button || t.label.chars().count() <= 40) && risky_word(&t.label).is_some() {
+        return Verdict::Ask(format!("Click “{}” in {}", short(&t.label), t.app));
     }
     // The title of Windows Settings never says which page is open, so every click there needs a yes.
     if t.bundle == WINDOWS_SETTINGS {
@@ -252,6 +250,16 @@ mod tests {
     #[test]
     fn ordinary_buttons_go() {
         for l in ["Search", "Sent", "Order History", "Sender", "New Tab", "Postcards", "Bookmarks", ""] {
+            assert_eq!(click(&at("x", "AXButton", l)), Verdict::Go, "{l}");
+        }
+    }
+
+    #[test]
+    fn a_harmless_phrase_does_not_excuse_the_rest() {
+        for l in ["Send presentation", "Delete sent messages", "Delete bookmarks", "Delete address book", "Agree and consent", "Delete order history"] {
+            assert!(asks(click(&at("x", "AXButton", l))), "{l}");
+        }
+        for l in ["Remove filters", "Your orders", "Address Book", "Present", "Sort order: newest"] {
             assert_eq!(click(&at("x", "AXButton", l)), Verdict::Go, "{l}");
         }
     }

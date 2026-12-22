@@ -1,0 +1,180 @@
+//! Finding and starting Claude Code, and knowing who is on the other end of the socket.
+
+use crate::settings::Settings;
+use anyhow::{anyhow, Result};
+use std::os::windows::io::{AsRawHandle, AsRawSocket};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+pub use uds_windows::{UnixListener, UnixStream};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Networking::WinSock::{WSAIoctl, SOCKET};
+use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION};
+
+pub const SIGN_IN: &str = "Claude Code is not signed in. Run “claude” in a terminal, sign in, then try again.";
+
+pub fn settings_folder() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var("APPDATA")?).join("DeskCaptain"))
+}
+
+/// npm installs `claude.cmd`, which cannot take a prompt with line breaks. Use what it starts.
+fn behind_shim(folder: &Path) -> Option<PathBuf> {
+    let package = folder.join("node_modules/@anthropic-ai/claude-code");
+    [package.join("bin/claude.exe"), package.join("cli.js")].into_iter().find(|p| p.is_file())
+}
+
+fn in_folder(folder: &Path) -> Option<PathBuf> {
+    let exe = folder.join("claude.exe");
+    if exe.is_file() {
+        return Some(exe);
+    }
+    folder.join("claude.cmd").is_file().then(|| behind_shim(folder)).flatten()
+}
+
+pub fn find_claude(settings: &Settings) -> Result<PathBuf> {
+    if let Some(p) = &settings.claude_path {
+        let shim = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("ps1"));
+        return Ok(p.parent().filter(|_| shim).and_then(behind_shim).unwrap_or_else(|| p.clone()));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home = |var: &str, rest: &str| std::env::var_os(var).map(|h| PathBuf::from(h).join(rest));
+    std::env::split_paths(&path)
+        // An empty or relative entry would mean whatever folder we happen to be in.
+        .filter(|p| p.is_absolute())
+        .chain(home("USERPROFILE", ".local\\bin"))
+        .chain(home("APPDATA", "npm"))
+        .find_map(|p| in_folder(&p))
+        .ok_or_else(|| anyhow!("Claude Code is not installed. Get it from claude.com/claude-code, then sign in by running “claude” in a terminal."))
+}
+
+pub fn claude_command(claude: &PathBuf) -> Command {
+    let script = claude.extension().is_some_and(|e| e.eq_ignore_ascii_case("js"));
+    let mut c = Command::new(if script { Path::new("node") } else { claude.as_path() });
+    if script {
+        c.arg(claude);
+    }
+    c.creation_flags(CREATE_NO_WINDOW.0);
+    c
+}
+
+/// Holds a process and everything it starts. Windows does not end children along with their
+/// parent, so without this a stopped Claude could leave helpers behind.
+pub struct Leash(Option<HANDLE>);
+unsafe impl Send for Leash {}
+
+impl Leash {
+    pub fn on(child: &Child) -> Self {
+        unsafe {
+            let Ok(job) = CreateJobObjectW(None, None) else { return Leash(None) };
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            // Also covers us crashing: Windows closes the handle, which ends the job.
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as *const _, size_of_val(&limits) as u32);
+            if set.and_then(|_| AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()))).is_err() {
+                let _ = CloseHandle(job);
+                return Leash(None);
+            }
+            Leash(Some(job))
+        }
+    }
+
+    pub fn end(&self, child: &mut Child) {
+        if let Some(job) = self.0 {
+            let _ = unsafe { TerminateJobObject(job, 1) };
+        }
+        let _ = child.kill();
+    }
+}
+
+impl Drop for Leash {
+    fn drop(&mut self) {
+        if let Some(job) = self.0 {
+            let _ = unsafe { CloseHandle(job) };
+        }
+    }
+}
+
+pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    const SIO_AF_UNIX_GETPEERPID: u32 = 0x5800_0100;
+    let (mut pid, mut len) = (0u32, 0u32);
+    let r = unsafe {
+        WSAIoctl(SOCKET(stream.as_raw_socket() as usize), SIO_AF_UNIX_GETPEERPID, None, 0, Some(&mut pid as *mut _ as *mut _), 4, &mut len, None, None)
+    };
+    (r == 0 && pid > 0).then_some(pid)
+}
+
+fn started(pid: u32) -> Option<u64> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut t = [FILETIME::default(); 4];
+        let [a, b, c, d] = &mut t;
+        let ok = GetProcessTimes(process, a, b, c, d);
+        let _ = CloseHandle(process);
+        ok.ok().map(|_| (t[0].dwHighDateTime as u64) << 32 | t[0].dwLowDateTime as u64)
+    }
+}
+
+pub fn parent(pid: u32) -> Option<u32> {
+    let up = unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut found = None;
+        let mut more = Process32FirstW(list, &mut e).is_ok();
+        while more && found.is_none() {
+            if e.th32ProcessID == pid {
+                found = Some(e.th32ParentProcessID);
+            }
+            more = Process32NextW(list, &mut e).is_ok();
+        }
+        let _ = CloseHandle(list);
+        found?
+    };
+    // Windows reuses process numbers, so a "parent" that is younger than its child is a stranger.
+    (up != 0 && started(up)? <= started(pid)?).then_some(up)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_socket_names_its_peer() {
+        let path = std::env::temp_dir().join(format!("deskcaptain-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let _client = UnixStream::connect(&path).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        assert_eq!(peer_pid(&server), Some(std::process::id()));
+        std::fs::remove_file(&path).unwrap();
+        assert!(UnixStream::connect(&path).is_err());
+    }
+
+    #[test]
+    fn the_leash_ends_grandchildren() {
+        let mut child = Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap();
+        let leash = Leash::on(&child);
+        let below = |pid| unsafe {
+            let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut n = 0;
+            let mut more = Process32FirstW(list, &mut e).is_ok();
+            while more {
+                n += (e.th32ParentProcessID == pid) as u32;
+                more = Process32NextW(list, &mut e).is_ok();
+            }
+            let _ = CloseHandle(list);
+            n
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while below(child.id()) == 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(below(child.id()) > 0);
+        leash.end(&mut child);
+        child.wait().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(below(child.id()), 0);
+    }
+}

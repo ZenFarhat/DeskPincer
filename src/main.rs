@@ -1,19 +1,33 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod agent;
-mod ax;
-mod capture;
 mod control;
 mod desktop;
+mod geom;
 mod guard;
-mod input;
 mod mcp;
 mod settings;
 mod takeover;
-mod ui;
+mod tree;
 
-use control::{Control, Event};
+#[cfg(target_os = "macos")]
+#[path = "macos/mod.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod platform;
+#[cfg(not(any(target_os = "macos", windows)))]
+compile_error!("DeskCaptain runs on macOS and Windows only.");
+
+// Both platforms offer the same modules, so the rest of the app does not care which one it is on.
+use platform::{apps, ax, capture, hooks, input, process, ui};
+
+use control::Control;
 use std::sync::Arc;
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    platform::prepare();
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("mcp-bridge") => mcp::bridge(args.get(2).map(String::as_str).unwrap_or("")),
@@ -25,7 +39,7 @@ fn main() -> anyhow::Result<()> {
             let ctl = Arc::new_cyclic(|me: &std::sync::Weak<Control>| {
                 let me = me.clone();
                 Control::new(move |e| {
-                    if let Event::Confirm(q) = e {
+                    if let control::Event::Confirm(q) = e {
                         eprintln!("would ask: {q}");
                         let me = me.clone();
                         std::thread::spawn(move || me.upgrade().map(|c| c.answer(false)));
@@ -61,9 +75,12 @@ fn app() -> anyhow::Result<()> {
 
     let settings = Arc::new(Mutex::new(settings::Settings::load()));
     let ctl = Arc::new(Control::new(ui::post));
+    ctl.takeover.store(settings.lock().unwrap().takeover, std::sync::atomic::Ordering::SeqCst);
     let socket = mcp::socket_path();
     if mcp::already_running(&socket) {
-        eprintln!("DeskCaptain is already running. Look for it in the menu bar.");
+        eprintln!("DeskCaptain is already running. Look for its icon.");
+        #[cfg(windows)]
+        ui::show_running();
         return Ok(());
     }
     let agent = agent::Agent::new(ctl.clone(), settings.clone(), socket.clone());
@@ -71,7 +88,7 @@ fn app() -> anyhow::Result<()> {
     mcp::serve(&socket, desk, agent.claude_pid.clone())?;
 
     let stopper = agent.clone();
-    takeover::watch(ctl.clone(), move |why| stopper.stop(why));
+    hooks::watch(ctl.clone(), move |why| stopper.stop(why));
 
     // Must stay alive for as long as the app runs.
     let hotkeys = GlobalHotKeyManager::new()?;
@@ -82,7 +99,7 @@ fn app() -> anyhow::Result<()> {
             ui::toggle();
         }
     }));
-    let note = registered.err().map(|e| format!("The shortcut {wanted} is not available ({e}). Open DeskCaptain from the menu bar instead."));
+    let note = registered.err().map(|e| format!("The shortcut {wanted} is not available ({e}). Click the DeskCaptain icon instead."));
     ui::run(agent, ctl, settings, note);
     Ok(())
 }

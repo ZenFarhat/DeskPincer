@@ -1,14 +1,13 @@
 //! Serves the desktop tools to Claude Code over MCP.
 //!
 //! Claude Code starts `deskcaptain mcp-bridge <socket>`, which only copies bytes to the running
-//! app. The app does the work itself, because it is the one with the macOS permissions.
+//! app. The app does the work itself, because it is the one with the system permissions.
 
 use crate::desktop::{tool_list, Desktop};
+use crate::process::{parent, peer_pid, UnixListener, UnixStream};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -29,7 +28,7 @@ pub fn serve(path: &Path, desktop: Arc<Desktop>, claude_pid: Arc<AtomicU32>) -> 
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let root = claude_pid.load(SeqCst);
-            if root == 0 || !peer_pid(&stream).is_some_and(|p| descends_from(p, root as i32)) {
+            if root == 0 || !peer_pid(&stream).is_some_and(|p| descends_from(p, root)) {
                 eprintln!("deskcaptain: refused a connection from an unknown process");
                 continue;
             }
@@ -40,28 +39,14 @@ pub fn serve(path: &Path, desktop: Arc<Desktop>, claude_pid: Arc<AtomicU32>) -> 
     Ok(())
 }
 
-fn peer_pid(stream: &UnixStream) -> Option<i32> {
-    let mut pid: libc::pid_t = 0;
-    let mut len = std::mem::size_of_val(&pid) as libc::socklen_t;
-    let ok = unsafe { libc::getsockopt(stream.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, &mut pid as *mut _ as *mut _, &mut len) };
-    (ok == 0 && pid > 0).then_some(pid)
-}
-
-fn parent(pid: i32) -> Option<i32> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of_val(&info) as i32;
-    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut _, size) };
-    (got == size).then_some(info.pbi_ppid as i32)
-}
-
-fn descends_from(mut pid: i32, root: i32) -> bool {
+fn descends_from(mut pid: u32, root: u32) -> bool {
     for _ in 0..12 {
         if pid == root {
             return true;
         }
         match parent(pid) {
-            Some(p) if p > 1 => pid = p,
-            _ => return false,
+            Some(p) => pid = p,
+            None => return false,
         }
     }
     false
@@ -128,12 +113,17 @@ mod tests {
 
     #[test]
     fn ancestry() {
-        let me = std::process::id() as i32;
+        let me = std::process::id();
         assert!(descends_from(me, me));
         assert!(descends_from(me, parent(me).unwrap()));
-        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn().unwrap();
-        assert!(descends_from(child.id() as i32, me));
-        assert!(!descends_from(me, child.id() as i32));
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("ping").args(["-n", "5", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn()
+        } else {
+            std::process::Command::new("/bin/sleep").arg("5").spawn()
+        }
+        .unwrap();
+        assert!(descends_from(child.id(), me));
+        assert!(!descends_from(me, child.id()));
         child.kill().unwrap();
         child.wait().unwrap();
     }

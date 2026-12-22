@@ -1,13 +1,13 @@
 //! State shared by the tools, the takeover watcher, the Claude process and the UI.
 
-use core_graphics::geometry::CGRect;
+use crate::geom::Rect;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub struct Mark {
-    pub frame: CGRect,
+    pub frame: Rect,
     pub label: String,
 }
 
@@ -15,6 +15,8 @@ pub enum Event {
     /// Claude is working; the text says on what.
     Working(String),
     Reply(String),
+    /// A step did not work. Claude is told as well and usually finds another way.
+    Failed(String),
     Idle,
     Stopped(String),
     Problem(String),
@@ -36,8 +38,11 @@ pub struct Control {
     /// True once the current turn has used the mouse or keyboard.
     pub acted: AtomicBool,
     pub confirming: AtomicBool,
+    /// Whether any touch of the mouse or keyboard stops the agent, see `Settings::takeover`.
+    pub takeover: AtomicBool,
     pub panel_has_keyboard: AtomicBool,
-    pub panel_frame: Mutex<Option<CGRect>>,
+    pub panel_frame: Mutex<Option<Rect>>,
+    stopped: Mutex<Option<Instant>>,
     answer: Mutex<Option<Sender<bool>>>,
     sink: Box<dyn Fn(Event) + Send + Sync>,
 }
@@ -50,8 +55,10 @@ impl Control {
             busy: AtomicBool::new(false),
             acted: AtomicBool::new(false),
             confirming: AtomicBool::new(false),
+            takeover: AtomicBool::new(false),
             panel_has_keyboard: AtomicBool::new(false),
             panel_frame: Mutex::new(None),
+            stopped: Mutex::new(None),
             answer: Mutex::new(None),
             sink: Box::new(sink),
         }
@@ -71,9 +78,15 @@ impl Control {
 
     /// Ends every running action at once and refuses new ones until `release`.
     pub fn halt(&self) {
+        *self.stopped.lock().unwrap() = Some(Instant::now());
         self.halted.store(true, SeqCst);
         self.run.fetch_add(1, SeqCst);
         self.answer(false);
+    }
+
+    /// The Esc that stops the work also reaches the panel, which must not hide because of it.
+    pub fn just_stopped(&self) -> bool {
+        self.stopped.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(600))
     }
 
     pub fn release(&self) {

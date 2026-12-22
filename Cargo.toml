@@ -2,7 +2,7 @@
 name = "deskcaptain"
 version = "0.1.0"
 edition = "2021"
-description = "Tell Claude what to do on your Mac, and watch it happen."
+description = "Tell Claude what to do on your computer, and watch it happen."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -11,6 +11,8 @@ anyhow = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 global-hotkey = "0.7"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-graphics = { version = "0.25", features = ["highsierra"] }
 accessibility-sys = "0.2"
@@ -24,6 +26,38 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-quartz-core = "0.3"
 objc2-screen-capture-kit = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+uds_windows = "1.2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # JPEG encoding is painfully slow unoptimised.
 [profile.dev.package."*"]

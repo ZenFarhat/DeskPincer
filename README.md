@@ -1,10 +1,10 @@
 # DeskCaptain
 
-Tell Claude what to do on your Mac, and watch it happen. Written in Rust, with a native AppKit interface.
+Tell Claude what to do on your Mac or Windows PC, and watch it happen. Written in Rust, with a native interface on each.
 
 It runs on your Claude subscription by starting the Claude Code you already have installed and signed in to. DeskCaptain never sees your login.
 
-## Set up
+## Set up on macOS
 
 You need macOS 14 or later, Rust, the Xcode command line tools, and Claude Code (run `claude` once to sign in).
 
@@ -16,14 +16,25 @@ open /Applications/DeskCaptain.app
 
 On first launch, allow DeskCaptain under System Settings › Privacy & Security, in both **Accessibility** (to click and type) and **Screen Recording** (to see). Then quit it from the menu bar and open it again.
 
+## Set up on Windows
+
+You need Windows 10 version 2004 or later, Rust, and Claude Code (run `claude` once to sign in).
+
+```powershell
+cargo build --release
+.\target\release\deskcaptain.exe
+```
+
+It sits in the notification area: click the icon to open the panel, right-click it for the menu. There are no permissions to grant. Windows keeps DeskCaptain away from programs that run as administrator, so it asks you to do those parts.
+
 ## Use
 
 | | |
 |---|---|
-| Open or hide the panel | Control-Option-Space |
-| Take the mouse back | Just move it, click or type |
-| Stop | Esc twice, or Stop |
-| Change model, start a new conversation, quit | Menu bar icon |
+| Open or hide the panel | Control-Option-Space (Ctrl+Alt+Space on Windows) |
+| Stop | Esc, or Stop |
+| See the conversation so far (Windows) | The arrow in the panel. Right-click a message to copy it |
+| Change model, start a new conversation, quit | Menu bar icon (right-click the tray icon on Windows) |
 
 You can type another message while it works, to correct or add something. An amber edge around the screen means it has the mouse.
 
@@ -32,28 +43,29 @@ You can type another message while it works, to correct or add something. An amb
 These rules are in the app (`src/guard.rs`), not only in Claude's instructions:
 
 - It asks before it clicks things named Send, Delete, Buy, Pay and similar, before Return in a chat app or terminal, and before anything Claude itself marks as hard to undo. No answer counts as no.
-- It never types into password fields, and stays out of password managers, macOS permission prompts and Privacy & Security settings.
+- It never types into password fields, and stays out of password managers, system permission prompts and privacy and security settings. On Windows it also asks before every click in Settings, and before Enter in File Explorer, search or the Run box, because those can start programs.
 - Claude gets three tools (`look`, `act`, `point`) and no shell or file access.
 
 The rules go by the names on screen, so an unlabelled button can slip through. Web pages and emails can also contain text written to mislead an AI. Keep an eye on it around money, private messages and anything you cannot undo.
 
-While it works, screenshots and window text go to Anthropic through Claude Code, like anything else you send Claude. DeskCaptain leaves its own windows out and does not save screenshots.
+While it works, screenshots and window text go to Anthropic through Claude Code, like anything else you send Claude. DeskCaptain leaves its own windows out and does not save screenshots. The conversation history is kept in memory only and is gone when you quit.
 
 ## Settings
 
-`~/Library/Application Support/DeskCaptain/settings.json`:
+`~/Library/Application Support/DeskCaptain/settings.json`, or `%APPDATA%\DeskCaptain\settings.json` on Windows:
 
 ```json
-{ "model": "sonnet", "effort": "low", "hotkey": "ctrl+alt+Space" }
+{ "model": "sonnet", "effort": "medium", "hotkey": "ctrl+alt+Space", "takeover": false }
 ```
 
-Add `"claude_path"` if Claude Code is somewhere unusual. Quit and reopen to apply changes.
+Add `"claude_path"` if Claude Code is somewhere unusual. `"effort"` can be `low`, `medium` or `high`: lower is quicker, higher makes fewer mistakes. Set `"takeover"` to `true` to stop it whenever you move the mouse, click or type. Quit and reopen to apply changes.
 
 ## Known limits
 
-- Shortcuts such as Command-A assume a US-style keyboard layout.
+- On macOS, shortcuts such as Command-A assume a US-style keyboard layout.
 - It sees one display at a time: the one with the front window.
-- It works on the visible desktop, so you cannot use the Mac for something else meanwhile.
+- Many Windows apps have no classic menu bar, so choosing menu items by name works in fewer of them.
+- It works on the visible desktop, so you cannot use the computer for something else meanwhile.
 
 ## Sharing it
 
@@ -66,9 +78,9 @@ This is meant for your own use with your own plan. Anthropic does not let develo
 | `agent.rs` | Starts Claude Code and exchanges messages with it |
 | `mcp.rs` | Offers the tools to Claude Code, and only to the copy it started |
 | `desktop.rs` | The three tools |
-| `ax.rs`, `capture.rs`, `input.rs` | Reading windows, screenshots, mouse and keyboard |
+| `tree.rs` | Turns a window into the text list Claude reads |
 | `guard.rs` | What needs a yes, and what is refused |
-| `takeover.rs` | Notices when you touch the mouse or keyboard |
-| `ui.rs` | Panel, overlay and menu bar item |
+| `takeover.rs` | Decides when your mouse or keyboard takes over |
+| `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `process.rs` (starting Claude Code), `ui.rs` (panel, overlay and icon) |
 
 `cargo test` runs the tests. `cargo run -- tool look '{}'` tries a tool from a terminal (debug builds only).

@@ -9,6 +9,8 @@ pub struct Settings {
     pub model: String,
     pub effort: String,
     pub hotkey: String,
+    /// Whether moving the mouse, clicking or typing stops the agent. Esc always does.
+    pub takeover: bool,
     /// Set only if DeskCaptain cannot find Claude Code by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_path: Option<PathBuf>,
@@ -16,14 +18,14 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { model: "sonnet".into(), effort: "low".into(), hotkey: "ctrl+alt+Space".into(), claude_path: None }
+        Settings { model: "sonnet".into(), effort: "medium".into(), hotkey: "ctrl+alt+Space".into(), takeover: false, claude_path: None }
     }
 }
 
 impl Settings {
     /// Also Claude Code's working folder, so it starts somewhere with none of the user's files.
     pub fn folder() -> Result<PathBuf> {
-        let dir = PathBuf::from(std::env::var("HOME")?).join("Library/Application Support/DeskCaptain");
+        let dir = crate::process::settings_folder()?;
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }

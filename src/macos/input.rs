@@ -8,7 +8,12 @@ use core_graphics::geometry::CGPoint;
 use std::thread::sleep;
 use std::time::Duration;
 
+pub use core_graphics::event::CGEventFlags as Mods;
+
 pub const TAG: i64 = 0x4445_534B;
+pub const SELECT_ALL: &str = "cmd+a";
+pub const HOLD_HELP: &str = "click: modifier keys to hold, such as [\"cmd\"]";
+pub const KEYS_HELP: &str = "key: such as \"return\", \"cmd+l\", \"cmd+shift+t\", \"down\"";
 
 fn source() -> Result<CGEventSource> {
     CGEventSource::new(CGEventSourceStateID::Private).map_err(|_| anyhow!("Could not create an input event"))
@@ -159,6 +164,7 @@ pub struct Combo {
 }
 
 impl Combo {
+    /// The main shortcut key: Command here, Control on Windows.
     pub fn cmd(&self) -> bool {
         self.flags.contains(CGEventFlags::CGEventFlagCommand)
     }

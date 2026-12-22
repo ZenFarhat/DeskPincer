@@ -3,8 +3,9 @@
 //! Signing in is entirely Claude Code's business. This app never sees a token.
 
 use crate::control::{Control, Event};
+use crate::process::{claude_command, find_claude, Leash, SIGN_IN};
 use crate::settings::Settings;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -14,11 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const PROMPT: &str = "\
-You are DeskCaptain, an assistant that operates the user's Mac for them through three tools: look, act and point.
+You are DeskCaptain, an assistant that operates the user's {computer} for them through three tools: look, act and point.
 
 Work fast. Each call to you takes about a second, so put every step you are sure of into one act call, and use its result \
 instead of calling look again. Start with act when you already know the first steps, such as opening an app. Prefer keyboard \
 shortcuts, menus and element ids to x, y positions. In a browser, open_url with a search or deep link is quicker than clicking through pages. \
+The app in front when you start is only where the user happened to be, not something you opened. To open an app, use open_app with its \
+ordinary name. Every result names the app now in front: make sure it is the one you want before you type or click in it. \
 Check the result before you say something is done.
 
 Do exactly what was asked and nothing beyond it. If the request is unclear in a way that matters, ask one short question instead of guessing. \
@@ -32,8 +35,18 @@ If you are stopped, the user has the mouse. Wait for their next message, then lo
 
 Your replies appear in a small panel. Write plain text without Markdown, usually one or two sentences: what you did, or the answer.";
 
+fn prompt() -> String {
+    if cfg!(windows) {
+        PROMPT.replace("{computer}", "Windows PC")
+            + "\n\nThis is Windows: shortcuts use ctrl where a Mac uses cmd, such as ctrl+c. Many apps have no menu bar, so prefer the listed controls to the menu action."
+    } else {
+        PROMPT.replace("{computer}", "Mac")
+    }
+}
+
 struct Session {
     child: Child,
+    leash: Leash,
     stdin: ChildStdin,
     /// Tells a late message from a replaced process apart from the current one's.
     serial: u64,
@@ -57,27 +70,8 @@ pub struct Agent {
     state: Mutex<State>,
 }
 
-/// Finds `claude` the way the user's own shell does, since apps do not inherit its PATH.
-fn find_claude(settings: &Settings) -> Result<PathBuf> {
-    if let Some(p) = &settings.claude_path {
-        return Ok(p.clone());
-    }
-    let out = Command::new("/bin/zsh").args(["-lic", "echo; echo CLAUDE_AT=$(whence -p claude)"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
-    if let Ok(out) = out {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if let Some(p) = text.lines().find_map(|l| l.strip_prefix("CLAUDE_AT=")).filter(|p| p.starts_with('/')) {
-            return Ok(p.into());
-        }
-    }
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    [home.join(".local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into()]
-        .into_iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| anyhow!("Claude Code is not installed. Get it from claude.com/claude-code, then sign in by running “claude” in Terminal."))
-}
-
 fn command(claude: &PathBuf) -> Command {
-    let mut c = Command::new(claude);
+    let mut c = claude_command(claude);
     for (key, _) in std::env::vars_os() {
         let k = key.to_string_lossy();
         // Leftover API settings would bill an API account instead of using the subscription.
@@ -85,10 +79,6 @@ fn command(claude: &PathBuf) -> Command {
             c.env_remove(&key);
         }
     }
-    // Claude Code may be a script that needs the `node` next to it.
-    let beside = claude.parent().map(|p| p.display().to_string()).unwrap_or_default();
-    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
-    c.env("PATH", format!("{beside}:{path}"));
     c
 }
 
@@ -109,7 +99,7 @@ impl Agent {
             let status = command(&claude).args(["auth", "status"]).stdin(Stdio::null()).output();
             let status: Value = status.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or(Value::Null);
             if status["loggedIn"] == json!(false) {
-                return me.ctl.emit(Event::Problem("Claude Code is not signed in. Run “claude” in Terminal, sign in, then try again.".into()));
+                return me.ctl.emit(Event::Problem(SIGN_IN.into()));
             }
             if let Some(plan) = status["subscriptionType"].as_str() {
                 me.ctl.emit(Event::Account(format!("Using your Claude {plan} plan")));
@@ -131,7 +121,7 @@ impl Agent {
             // No shell, no file access, none of the user's plugins or hooks: only our three tools.
             .args(["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands"])
             .args(["--allowedTools", "mcp__desk", "--permission-mode", "dontAsk", "--no-session-persistence"])
-            .args(["--model", &settings.model, "--effort", &settings.effort, "--system-prompt", PROMPT])
+            .args(["--model", &settings.model, "--effort", &settings.effort, "--system-prompt", &prompt()])
             .arg("--mcp-config")
             .arg(mcp.to_string())
             // Load our tools up front; searching for them would cost an extra round trip.
@@ -143,6 +133,7 @@ impl Agent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().with_context(|| format!("Could not start {}", claude.display()))?;
+        let leash = Leash::on(&child);
         self.claude_pid.store(child.id(), SeqCst);
         state.serial += 1;
         let serial = state.serial;
@@ -163,7 +154,7 @@ impl Agent {
             }
             me.ended(serial, errors.join().unwrap_or_default());
         });
-        state.session = Some(Session { child, stdin, serial });
+        state.session = Some(Session { child, leash, stdin, serial });
         Ok(())
     }
 
@@ -217,7 +208,7 @@ impl Agent {
             if state.stopping {
                 // Claude never confirmed. End the process; `ended` tidies up.
                 if let Some(s) = state.session.as_mut().filter(|s| s.serial == serial) {
-                    let _ = s.child.kill();
+                    s.leash.end(&mut s.child);
                 }
             }
         });
@@ -231,7 +222,7 @@ impl Agent {
         {
             let mut state = self.state.lock().unwrap();
             if let Some(mut s) = state.session.take() {
-                let _ = s.child.kill();
+                s.leash.end(&mut s.child);
                 let _ = s.child.wait();
             }
             state.stopping = false;
@@ -246,7 +237,7 @@ impl Agent {
     pub fn shut_down(&self) {
         self.ctl.halt();
         if let Some(mut s) = self.state.lock().unwrap().session.take() {
-            let _ = s.child.kill();
+            s.leash.end(&mut s.child);
         }
         let _ = std::fs::remove_file(&self.socket);
     }

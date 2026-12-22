@@ -306,7 +306,7 @@ impl Ui {
         status.setMaximumNumberOfLines(1);
         status.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         let stop = button("Stop", sel!(stop:));
-        stop.setToolTip(Some(ns_string!("Or press Esc twice, or just move the mouse")));
+        stop.setToolTip(Some(ns_string!("Or press Esc")));
 
         let question = label(13.0, &NSColor::labelColor());
         question.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe { NSFontWeightMedium })));
@@ -408,7 +408,7 @@ impl Ui {
         menu.addItem(&item("Quit DeskCaptain", Some(sel!(quit:)), "q"));
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(b) = status_item.button(mtm) {
-            let data = NSData::with_bytes(include_bytes!("../icons/tray.png"));
+            let data = NSData::with_bytes(include_bytes!("../../icons/tray.png"));
             if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
                 image.setSize(NSSize::new(18.0, 18.0));
                 image.setTemplate(true);
@@ -496,7 +496,7 @@ impl Ui {
     }
 
     fn escape(&self) {
-        if self.ctl.busy.load(SeqCst) {
+        if self.ctl.busy.load(SeqCst) || self.ctl.just_stopped() {
             self.let_go()
         } else {
             self.hide()
@@ -536,6 +536,7 @@ impl Ui {
                 view.status = Some(what);
             }
             Event::Reply(text) => view.reply = text,
+            Event::Failed(why) => return eprintln!("deskcaptain: a step failed: {why}"),
             Event::Idle => {
                 view.status = None;
                 if !view.reply.is_empty() && !self.panel.isVisible() {

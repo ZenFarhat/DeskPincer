@@ -1,19 +1,18 @@
 //! The tools Claude gets: look at the screen, act on it, point at something.
 
-use crate::ax::{self, El};
+use crate::apps::{self, App};
+use crate::ax::El;
 use crate::capture::{self, Shot};
 use crate::control::{Control, Event, Mark};
+use crate::geom::{Point, Rect, Size};
 use crate::guard::{self, Target, Verdict};
-use crate::input;
+use crate::input::{self, Mods};
+use crate::tree::{self, Tree};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
-use core_graphics::event::CGEventFlags;
-use core_graphics::geometry::{CGPoint, CGRect, CGSize};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::process::Command;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -130,14 +129,14 @@ pub fn tool_list() -> Value {
         "do": {"type": "string", "enum": ["click", "hover", "fill", "type", "key", "scroll", "drag", "menu", "open_app", "open_url", "wait", "wait_for"]},
         "right": {"description": "click: true for a right-click. scroll: lines to the right."},
         "count": {"type": "integer", "description": "click: 2 for a double-click"},
-        "hold": {"type": "array", "items": {"type": "string"}, "description": "click: modifier keys to hold, such as [\"cmd\"]"},
+        "hold": {"type": "array", "items": {"type": "string"}, "description": input::HOLD_HELP},
         "text": {"type": "string", "description": "fill, type: the text. wait_for: text that should appear in the window."},
-        "keys": {"type": "string", "description": "key: such as \"return\", \"cmd+l\", \"cmd+shift+t\", \"down\""},
+        "keys": {"type": "string", "description": input::KEYS_HELP},
         "times": {"type": "integer", "description": "key: how often to press"},
         "down": {"type": "integer", "description": "scroll: lines down, negative for up. About 10 is half a page."},
         "to_element": {"type": "integer"}, "to_x": {"type": "number"}, "to_y": {"type": "number"},
         "path": {"type": "array", "items": {"type": "string"}, "description": "menu: such as [\"File\", \"Save\"]"},
-        "name": {"type": "string", "description": "open_app: such as \"Notes\""},
+        "name": {"type": "string", "description": "open_app: such as \"Calculator\""},
         "url": {"type": "string"},
         "ms": {"type": "integer"},
         "risk": {"type": "string", "description": "Set this when the step sends, posts, buys, deletes, or is otherwise hard to undo. Say what will happen in a few words. The user is asked first."}
@@ -158,7 +157,7 @@ pub fn tool_list() -> Value {
         {
             "name": "act",
             "description": "Do one or more things in order, then return what the screen shows. Send every step you are sure of in one call. \
-                `fill` replaces a field's content; `type` types into whatever has focus. `menu` works without opening the menu. \
+                `fill` replaces a field's content; `type` types into whatever has focus. `menu` picks from the app's menu bar by name. \
                 After an action that loads something, add wait_for with text you expect. Stops at the first step that fails.",
             "inputSchema": {"type": "object", "required": ["actions"], "properties": {
                 "actions": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["do"], "properties": action}},
@@ -184,109 +183,41 @@ fn picture(shot: &Shot) -> Value {
     json!({"type": "image", "mimeType": "image/jpeg", "data": base64::engine::general_purpose::STANDARD.encode(&shot.jpeg)})
 }
 
-fn center(r: CGRect) -> CGPoint {
-    CGPoint::new(r.origin.x + r.size.width / 2.0, r.origin.y + r.size.height / 2.0)
+fn center(r: Rect) -> Point {
+    Point::new(r.origin.x + r.size.width / 2.0, r.origin.y + r.size.height / 2.0)
 }
 
-struct Front {
-    pid: i32,
-    name: String,
-    bundle: String,
-}
-
-fn front() -> Result<Front> {
-    let app = NSWorkspace::sharedWorkspace().frontmostApplication().ok_or_else(|| anyhow!("No app is in front"))?;
-    Ok(describe_app(&app))
-}
-
-fn describe_app(app: &NSRunningApplication) -> Front {
-    Front {
-        pid: app.processIdentifier(),
-        name: app.localizedName().map(|s| s.to_string()).unwrap_or_default(),
-        bundle: app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default(),
-    }
-}
-
-fn front_window(app: &El) -> Option<El> {
-    app.el("AXFocusedWindow").or_else(|| app.el("AXMainWindow")).or_else(|| app.els("AXWindows").into_iter().next())
-}
-
-fn target(app: Front, el: Option<&El>) -> Target {
-    let window = front_window(&El::app(app.pid)).and_then(|w| w.text("AXTitle")).unwrap_or_default();
+fn target(app: &App, el: Option<&El>) -> Target {
     Target {
-        app: app.name,
-        bundle: app.bundle,
-        window,
-        label: el.map(|e| e.control_label()).unwrap_or_default(),
+        app: app.name.clone(),
+        bundle: app.bundle.clone(),
+        window: app.window().and_then(|w| w.title()).unwrap_or_default(),
+        label: el.map(tree::control_label).unwrap_or_default(),
         role: el.map(|e| e.role()).unwrap_or_default(),
         secure: el.is_some_and(|e| e.is_secure()),
+        elevated: app.elevated,
     }
 }
 
 /// What a key press would reach.
 fn keyboard_target() -> Result<(Target, Option<El>)> {
-    let app = front()?;
-    let focused = El::app(app.pid).el("AXFocusedUIElement");
-    Ok((target(app, focused.as_ref()), focused))
+    let app = apps::front()?;
+    let focused = app.focused();
+    Ok((target(&app, focused.as_ref()), focused))
 }
 
 /// What a click at this point would reach, other than our own windows.
-fn mouse_target(p: CGPoint) -> Result<Target> {
-    let me = std::process::id() as i32;
-    let direct = El::everything().at(p.x, p.y).and_then(|el| Some((el.pid()?, el))).filter(|(pid, _)| *pid != me);
-    let (pid, mut hit) = match direct {
-        Some((pid, el)) => (pid, Some(el)),
-        // Our own panel is on top, or that spot has no accessible element.
-        None => {
-            let pid = window_owner(p).ok_or_else(|| anyhow!("Nothing is at that point"))?;
-            (pid, El::app(pid).at(p.x, p.y))
-        }
-    };
-    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-        .map(|a| describe_app(&a))
-        .unwrap_or(Front { pid, name: "another program".into(), bundle: String::new() });
+fn mouse_target(p: Point) -> Result<Target> {
+    let (app, mut hit) = apps::at(p)?;
     // Name the button, not the text or icon inside it.
     if let Some(el) = &hit {
         if matches!(el.role().as_str(), "AXStaticText" | "AXImage" | "AXGroup" | "AXUnknown") {
-            if let Some(parent) = el.el("AXParent").filter(|p| matches!(p.role().as_str(), "AXButton" | "AXLink" | "AXMenuItem")) {
+            if let Some(parent) = el.parent().filter(|p| matches!(p.role().as_str(), "AXButton" | "AXLink" | "AXMenuItem")) {
                 hit = Some(parent);
             }
         }
     }
-    Ok(target(app, hit.as_ref()))
-}
-
-/// The process whose window is on top at this point, from the window server's own list.
-fn window_owner(p: CGPoint) -> Option<i32> {
-    use core_foundation::base::{CFType, TCFType};
-    use core_foundation::dictionary::CFDictionary;
-    use core_foundation::number::CFNumber;
-    use core_foundation::string::CFString;
-    use core_graphics::window::*;
-    let list = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID)?;
-    let me = std::process::id() as i32;
-    for raw in list.iter() {
-        let info: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(*raw as _) };
-        let number = |key| {
-            let key = unsafe { CFString::wrap_under_get_rule(key) };
-            info.find(&key).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64())
-        };
-        let (Some(pid), Some(alpha)) = (unsafe { number(kCGWindowOwnerPID) }, unsafe { number(kCGWindowAlpha) }) else { continue };
-        if pid as i32 == me || alpha <= 0.01 {
-            continue;
-        }
-        let key = unsafe { CFString::wrap_under_get_rule(kCGWindowBounds) };
-        let Some(bounds) = info.find(&key).and_then(|v| v.downcast::<CFDictionary>()) else { continue };
-        let Some(r) = CGRect::from_dict_representation(&bounds) else { continue };
-        // The Dock always keeps an invisible window over the whole display.
-        if unsafe { number(kCGWindowLayer) } == Some(20.0) && r.size.height > 400.0 && r.size.width > 400.0 {
-            continue;
-        }
-        if r.contains(&p) {
-            return Some(pid as i32);
-        }
-    }
-    None
+    Ok(target(&app, hit.as_ref()))
 }
 
 impl Desktop {
@@ -318,7 +249,7 @@ impl Desktop {
             }
             let a = shot.to_screen(x, y);
             let b = shot.to_screen((x + w).min(shot.width as f64), (y + h).min(shot.height as f64));
-            let area = CGRect::new(&a, &CGSize::new(b.x - a.x, b.y - a.y));
+            let area = Rect::new(&a, &Size::new(b.x - a.x, b.y - a.y));
             let zoomed = capture::capture(center(area), Some(area))?;
             return Ok(vec![text("Zoomed in. Click positions still refer to the full screenshot."), picture(&zoomed)]);
         }
@@ -326,21 +257,28 @@ impl Desktop {
     }
 
     fn observe(&self, seen: &mut Seen, screenshot: bool) -> Result<Vec<Value>> {
-        let app = front()?;
-        let root = El::app(app.pid);
-        // Electron apps only build their accessibility tree when asked.
-        root.set_flag("AXManualAccessibility", true);
-        let window = front_window(&root);
+        let app = apps::front()?;
+        app.wake();
+        let window = app.window();
         let place = window.as_ref().and_then(|w| w.frame()).map(center).unwrap_or_else(input::pointer);
 
-        let tree_of = window.clone();
-        let reader = std::thread::spawn(move || tree_of.map(|w| ax::read_window(&w, MAX_ITEMS, Duration::from_millis(900))));
+        // An open menu is on top of the window, so it comes first.
+        let tree_of: Vec<El> = app.popups().into_iter().chain(window.clone()).collect();
+        let reader = std::thread::spawn(move || {
+            let (mut items, mut truncated) = (vec![], false);
+            for w in tree_of {
+                let part = tree::read_window(&w, MAX_ITEMS.saturating_sub(items.len()), Duration::from_millis(900));
+                truncated |= part.truncated;
+                items.extend(part.items);
+            }
+            Tree { items, truncated }
+        });
         // Positions in the text list need a screenshot's scale even when the picture itself is not sent.
         let shot = capture::capture(place, None);
-        let tree = reader.join().ok().flatten();
+        let tree = reader.join().ok();
         let shot = shot?;
 
-        let title = window.and_then(|w| w.text("AXTitle")).unwrap_or_default();
+        let title = window.and_then(|w| w.title()).unwrap_or_default();
         let mut out = format!("Front app: {}. Window: {:?}. Screenshot size: {}x{}.\n", app.name, title, shot.width, shot.height);
         seen.elements.clear();
         match tree {
@@ -370,7 +308,7 @@ impl Desktop {
         Ok(content)
     }
 
-    fn locate(&self, seen: &Seen, at: Spot) -> Result<CGPoint> {
+    fn locate(&self, seen: &Seen, at: Spot) -> Result<Point> {
         if let Some(id) = at.element {
             let el = seen.elements.get(&id).ok_or_else(|| anyhow!("Element {id} is not in the latest list. Look again."))?;
             let frame = el.frame().ok_or_else(|| anyhow!("Element {id} is gone. Look again."))?;
@@ -388,9 +326,9 @@ impl Desktop {
     fn clear(&self, run: u64, verdict: Verdict, risk: &Option<String>) -> Result<bool> {
         let question = match (verdict, risk) {
             (Verdict::Refuse(why), _) => bail!("{why}"),
-            (Verdict::Ask(what), Some(r)) => format!("{what}\n{}", ax::clip(r, 140)),
+            (Verdict::Ask(what), Some(r)) => format!("{what}\n{}", tree::clip(r, 140)),
             (Verdict::Ask(what), None) => what,
-            (Verdict::Go, Some(r)) => ax::clip(r, 140),
+            (Verdict::Go, Some(r)) => tree::clip(r, 140),
             (Verdict::Go, None) => return Ok(false),
         };
         let yes = self.ctl.confirm(&question, PATIENCE);
@@ -404,13 +342,13 @@ impl Desktop {
     }
 
     /// Clears a mouse action, then makes sure the same thing is still under that point.
-    fn clear_mouse(&self, run: u64, seen: &Seen, at: Spot, risk: &Option<String>, judge: impl Fn(&Target) -> Verdict) -> Result<CGPoint> {
+    fn clear_mouse(&self, run: u64, seen: &Seen, at: Spot, risk: &Option<String>, judge: impl Fn(&Target) -> Verdict) -> Result<Point> {
         let p = self.locate(seen, at)?;
         let before = mouse_target(p)?;
         if let Some(el) = at.element.and_then(|id| seen.elements.get(&id)) {
             // The element's own name counts too, in case the hit test lands on an unnamed child.
             let mut own = before.clone();
-            own.label = el.control_label();
+            own.label = tree::control_label(el);
             own.role = el.role();
             if let (Verdict::Go, v @ Verdict::Ask(_)) = (judge(&before), judge(&own)) {
                 self.clear(run, v, risk)?;
@@ -438,7 +376,7 @@ impl Desktop {
         Ok(())
     }
 
-    fn with_mouse(&self, p: CGPoint, f: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn with_mouse(&self, p: Point, f: impl FnOnce() -> Result<()>) -> Result<()> {
         self.ctl.emit(Event::Pointer(p.x, p.y));
         let covered = self.ctl.panel_frame.lock().unwrap().is_some_and(|r| r.contains(&p));
         if covered {
@@ -467,6 +405,7 @@ impl Desktop {
                 if !self.ctl.live(run) {
                     bail!("The user stopped this. {i} of {total} steps were done.");
                 }
+                self.ctl.emit(Event::Failed(e.to_string()));
                 failure = Some(format!("Step {} of {total} failed: {e}\nThe steps before it were done; the ones after it were not.", i + 1));
                 break;
             }
@@ -487,11 +426,11 @@ impl Desktop {
         match &step.action {
             Action::Click { at, right, count, hold } => {
                 let p = self.clear_mouse(run, seen, *at, risk, guard::click)?;
-                let mut flags = CGEventFlags::empty();
+                let mut flags = Mods::empty();
                 for m in hold {
                     flags |= input::modifier(m).ok_or_else(|| anyhow!("Unknown modifier {m:?}"))?;
                 }
-                let name = mouse_target(p).map(|t| ax::clip(&t.label, 40)).unwrap_or_default();
+                let name = mouse_target(p).map(|t| tree::clip(&t.label, 40)).unwrap_or_default();
                 say(if name.is_empty() { "Clicking".into() } else { format!("Clicking “{name}”") });
                 self.with_mouse(p, || input::click(p, *right, count.unwrap_or(1), flags))
             }
@@ -501,7 +440,7 @@ impl Desktop {
             }
             Action::Fill { at, text } => {
                 let p = self.clear_mouse(run, seen, *at, &None, guard::click)?;
-                self.with_mouse(p, || input::click(p, false, 1, CGEventFlags::empty()))?;
+                self.with_mouse(p, || input::click(p, false, 1, Mods::empty()))?;
                 ctl.wait(run, Duration::from_millis(120));
                 self.wait_for_keyboard(run)?;
                 let (t, focused) = keyboard_target()?;
@@ -511,7 +450,7 @@ impl Desktop {
                 self.clear(run, guard::type_text(&t, text), risk)?;
                 say("Filling in a field".into());
                 // Select all is safe only inside the field, which the role check above established.
-                input::press(&input::parse_combo("cmd+a")?)?;
+                input::press(&input::parse_combo(input::SELECT_ALL)?)?;
                 ctl.wait(run, Duration::from_millis(30));
                 if let Some(field) = &focused {
                     field.select_all();
@@ -552,7 +491,7 @@ impl Desktop {
             Action::Scroll { at, down, right } => {
                 let p = if at.element.is_none() && at.x.is_none() {
                     let shot = seen.shot.as_ref().ok_or_else(|| anyhow!("Look at the screen first."))?;
-                    front_window(&El::app(front()?.pid)).and_then(|w| w.frame()).map(center).unwrap_or(center(shot.area))
+                    apps::front()?.window().and_then(|w| w.frame()).map(center).unwrap_or(center(shot.area))
                 } else {
                     self.locate(seen, *at)?
                 };
@@ -572,30 +511,27 @@ impl Desktop {
                 self.with_mouse(from, || input::drag(from, to))
             }
             Action::Menu { path } => {
-                let app = front()?;
-                let item = ax::find_menu(&El::app(app.pid), path).map_err(|e| anyhow!(e))?;
-                let pid = app.pid;
-                let t = target(app, None);
-                if self.clear(run, guard::menu(&t, path), risk)? && front()?.pid != pid {
+                let app = apps::front()?;
+                app.check_menu(path)?;
+                if self.clear(run, guard::menu(&target(&app, None), path), risk)? && apps::front()?.pid != app.pid {
                     bail!("Another app came to the front while waiting for the user. Look again.");
                 }
                 say(format!("Choosing {}", path.join(" › ")));
-                // Items that open a dialog report failure because they never return in time.
-                item.press();
-                Ok(())
+                app.choose_menu(path)
             }
             Action::OpenApp { name } => {
                 self.clear(run, Verdict::Go, risk)?;
                 say(format!("Opening {name}"));
-                let out = Command::new("/usr/bin/open").arg("-a").arg(name).output()?;
-                if !out.status.success() {
-                    bail!("There is no app called {name:?}.");
-                }
-                let wanted = name.to_lowercase();
-                let end = Instant::now() + Duration::from_secs(6);
-                while Instant::now() < end {
-                    let f = front()?;
-                    if f.name.to_lowercase().contains(&wanted) && front_window(&El::app(f.pid)).is_some() {
+                let opening = apps::open_app(name)?;
+                let end = Instant::now() + Duration::from_secs(if cfg!(windows) { 12 } else { 6 });
+                while !opening.ready()? {
+                    if Instant::now() > end {
+                        // The next steps must not land in whatever is in front instead.
+                        // macOS apps can go by another name than the one they open with, so it gets the benefit of the doubt.
+                        if cfg!(windows) {
+                            let front = apps::front().map(|a| a.name).unwrap_or_default();
+                            bail!("{name} was started but is not in front yet; {front:?} was already open and still is. Do not type or click there. Look again in a moment, or open {name} once more.");
+                        }
                         break;
                     }
                     if !ctl.wait(run, Duration::from_millis(80)) {
@@ -606,10 +542,8 @@ impl Desktop {
             }
             Action::OpenUrl { url } => {
                 self.clear(run, guard::url(url), risk)?;
-                say(format!("Opening {}", ax::clip(url, 60)));
-                if !Command::new("/usr/bin/open").arg(url.trim()).status()?.success() {
-                    bail!("macOS could not open that link.");
-                }
+                say(format!("Opening {}", tree::clip(url, 60)));
+                apps::open_url(url.trim())?;
                 ctl.wait(run, Duration::from_millis(900));
                 Ok(())
             }
@@ -624,10 +558,10 @@ impl Desktop {
                 let limit = ms.unwrap_or(6_000).min(30_000);
                 let end = Instant::now() + Duration::from_millis(limit);
                 loop {
-                    let window = front_window(&El::app(front()?.pid));
+                    let window = apps::front()?.window();
                     if let Some(w) = window {
-                        let titled = w.text("AXTitle").is_some_and(|t| t.to_lowercase().contains(&wanted));
-                        if titled || ax::read_window(&w, 1500, Duration::from_millis(1200)).items.iter().any(|i| i.text.to_lowercase().contains(&wanted)) {
+                        let titled = w.title().is_some_and(|t| t.to_lowercase().contains(&wanted));
+                        if titled || tree::read_window(&w, 1500, Duration::from_millis(1200)).items.iter().any(|i| i.text.to_lowercase().contains(&wanted)) {
                             return Ok(());
                         }
                     }
@@ -650,10 +584,10 @@ impl Desktop {
                 Some(f) => f,
                 None => {
                     let p = self.locate(seen, m.at)?;
-                    CGRect::new(&CGPoint::new(p.x - 22.0, p.y - 22.0), &CGSize::new(44.0, 44.0))
+                    Rect::new(&Point::new(p.x - 22.0, p.y - 22.0), &Size::new(44.0, 44.0))
                 }
             };
-            marks.push(Mark { frame, label: ax::clip(&m.label, 60) });
+            marks.push(Mark { frame, label: tree::clip(&m.label, 60) });
         }
         self.ctl.emit(Event::Marks(marks));
         Ok(vec![text("Shown on the user's screen until the next action.")])

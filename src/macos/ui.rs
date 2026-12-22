@@ -3,9 +3,10 @@
 
 use crate::agent::Agent;
 use crate::control::{Control, Event, Mark};
+use crate::history::{Entry, History, NOTHING_YET};
 use crate::settings::Settings;
-use crate::{apps, ax, capture};
-use super::voice::{self, Recording};
+use crate::talk::{self, Panel as _, Talk};
+use crate::{ax, capture, voice};
 use core_graphics::geometry::CGRect;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -23,6 +24,7 @@ const WIDTH: f64 = 460.0;
 const PAD: f64 = 16.0;
 const ROW: f64 = 50.0;
 const MAX_REPLY: f64 = 300.0;
+const MAX_HISTORY: f64 = 440.0;
 const MODELS: [(&str, &str); 3] = [("sonnet", "Sonnet (recommended)"), ("opus", "Opus (more careful, slower)"), ("haiku", "Haiku (fastest)")];
 
 thread_local! {
@@ -34,7 +36,7 @@ pub fn post(e: Event) {
 }
 
 /// Runs something with the UI, from any thread.
-fn on_ui(f: impl FnOnce(&Ui) + Send + 'static) {
+pub fn on_ui(f: impl FnOnce(&Ui) + Send + 'static) {
     DispatchQueue::main().exec_async(move || {
         UI.with(|ui| {
             if let Some(ui) = ui.get() {
@@ -48,15 +50,11 @@ pub fn toggle() {
     on_ui(|ui| ui.toggle());
 }
 
-pub fn toggle_voice() {
-    on_ui(|ui| ui.press_voice());
-}
-
 define_class!(
     // A borderless window refuses the keyboard unless it says otherwise.
     #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
-    #[name = "DeskCaptainPanel"]
+    #[name = "DeskPincerPanel"]
     struct Panel;
 
     impl Panel {
@@ -76,7 +74,7 @@ struct Links {
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "DeskCaptainController"]
+    #[name = "DeskPincerController"]
     #[ivars = Links]
     struct Controller;
 
@@ -115,20 +113,17 @@ define_class!(
         fn submit(&self, _: &AnyObject) {
             UI.with(|ui| {
                 let Some(ui) = ui.get() else { return };
-                // Return while speaking means: that was all, do it.
-                if !ui.finish_voice(true) {
-                    ui.send_input();
-                }
+                ui.send_input();
             });
         }
         #[unsafe(method(voice:))]
         fn voice(&self, _: &AnyObject) {
-            UI.with(|ui| if let Some(ui) = ui.get() { ui.press_voice() });
+            UI.with(|ui| if let Some(ui) = ui.get() { talk::press(ui) });
         }
         #[unsafe(method(pickVoice:))]
         fn pick_voice(&self, item: &NSMenuItem) {
             let Some(model) = voice::MODELS.get(item.tag() as usize) else { return };
-            UI.with(|ui| if let Some(ui) = ui.get() { ui.pick_voice(model) });
+            UI.with(|ui| if let Some(ui) = ui.get() { talk::pick(ui, model) });
         }
         #[unsafe(method(stop:))]
         fn stop(&self, _: &AnyObject) {
@@ -136,11 +131,15 @@ define_class!(
         }
         #[unsafe(method(allow:))]
         fn allow(&self, _: &AnyObject) {
-            self.ivars().ctl.answer(true);
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.answer(true) });
         }
         #[unsafe(method(deny:))]
         fn deny(&self, _: &AnyObject) {
-            self.ivars().ctl.answer(false);
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.answer(false) });
+        }
+        #[unsafe(method(history:))]
+        fn history(&self, _: &AnyObject) {
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.toggle_history() });
         }
         #[unsafe(method(open:))]
         fn open(&self, _: &AnyObject) {
@@ -166,7 +165,7 @@ define_class!(
         fn quit(&self, _: &AnyObject) {
             self.ivars().agent.shut_down();
             voice::shut_down();
-            UI.with(|ui| if let Some(ui) = ui.get() { ui.cancel_voice(); });
+            UI.with(|ui| if let Some(ui) = ui.get() { talk::stop(ui); });
             NSApplication::sharedApplication(self.mtm()).terminate(None);
         }
     }
@@ -178,14 +177,7 @@ struct View {
     question: Option<String>,
 }
 
-enum Voice {
-    Off,
-    Recording(Recording),
-    /// Whisper is at work. The number tells a cancelled recording's text from the current one's.
-    Writing { id: u64, send: bool },
-}
-
-struct Ui {
+pub struct Ui {
     mtm: MainThreadMarker,
     ctl: Arc<Control>,
     panel: Retained<Panel>,
@@ -201,10 +193,13 @@ struct Ui {
     line: Retained<NSBox>,
     input: Retained<NSTextField>,
     mic: Retained<NSButton>,
-    voice: RefCell<Voice>,
-    voice_count: Cell<u64>,
-    /// Percentage of the speech model that has arrived.
-    downloading: Cell<Option<u64>>,
+    arrow: Retained<NSButton>,
+    history: RefCell<History>,
+    /// The panel shows the whole conversation instead of the last reply.
+    expanded: Cell<bool>,
+    /// What the text view holds, so that it is only filled again, and a selection only lost, when that changed.
+    written: RefCell<(bool, Vec<Entry>, String)>,
+    talk: Talk,
     voices: Vec<Retained<NSMenuItem>>,
     overlay: Retained<NSPanel>,
     border: Retained<CAShapeLayer>,
@@ -259,10 +254,59 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
     app.run();
 }
 
+impl talk::Panel for Ui {
+    fn talk(&self) -> &Talk {
+        &self.talk
+    }
+
+    fn say(&self, text: String) {
+        self.history.borrow_mut().add(Entry::Note(text.clone()));
+        self.view.borrow_mut().reply = text;
+        self.panel.orderFrontRegardless();
+        self.layout();
+    }
+
+    fn appear(&self) {
+        self.panel.orderFrontRegardless();
+        self.publish_frame();
+    }
+
+    /// Stays visible but hands the keyboard back to the app underneath.
+    fn let_go(&self) {
+        self.panel.orderOut(None);
+        self.panel.orderFrontRegardless();
+        self.ctl.panel_has_keyboard.store(self.panel.isKeyWindow(), SeqCst);
+    }
+
+    fn field_is_empty(&self) -> bool {
+        self.input.stringValue().to_string().trim().is_empty()
+    }
+
+    fn send(&self, text: String) {
+        if self.permitted() {
+            self.history.borrow_mut().add(Entry::You(text.clone()));
+            self.controller.ivars().agent.send(text);
+        }
+    }
+
+    fn show_voice(&self) {
+        let chosen = self.talk.chosen();
+        for (item, model) in self.voices.iter().zip(&voice::MODELS) {
+            item.setState(if chosen.as_deref() == Some(model.id) { NSControlStateValueOn } else { NSControlStateValueOff });
+        }
+        let (symbol, color, tip) = self.mic_look();
+        self.input.setPlaceholderString(Some(&NSString::from_str(&self.talk.hint())));
+        let tip = NSString::from_str(tip);
+        self.mic.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&tip)).as_deref());
+        self.mic.setContentTintColor(Some(&color));
+        self.mic.setToolTip(Some(&tip));
+    }
+}
+
 impl Ui {
     fn build(mtm: MainThreadMarker, agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>) -> Ui {
         let controller: Retained<Controller> = {
-            let this = Controller::alloc(mtm).set_ivars(Links { agent, ctl: ctl.clone(), settings: settings.clone() });
+            let this = Controller::alloc(mtm).set_ivars(Links { agent: agent.clone(), ctl: ctl.clone(), settings: settings.clone() });
             unsafe { msg_send![super(this), init] }
         };
         let target: &AnyObject = &controller;
@@ -282,7 +326,7 @@ impl Ui {
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(true);
         panel.setMovableByWindowBackground(true);
-        panel.setTitle(ns_string!("DeskCaptain"));
+        panel.setTitle(ns_string!("DeskPincer"));
         panel.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
 
         let body = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), rect(0.0, 0.0, WIDTH, ROW));
@@ -358,8 +402,12 @@ impl Ui {
         let mic = button("", sel!(voice:));
         mic.setBordered(false);
         mic.setImagePosition(NSCellImagePosition::ImageOnly);
+        let arrow = button("", sel!(history:));
+        arrow.setBordered(false);
+        arrow.setImagePosition(NSCellImagePosition::ImageOnly);
+        arrow.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
 
-        let parts: [&NSView; 10] = [&scroll, &spinner, &status, &stop, &question, &allow, &deny, &line, &input, &mic];
+        let parts: [&NSView; 11] = [&scroll, &spinner, &status, &stop, &question, &allow, &deny, &line, &input, &mic, &arrow];
         for v in parts {
             body.addSubview(v);
         }
@@ -414,7 +462,7 @@ impl Ui {
         let account = item("Connecting to Claude…", None, "");
         menu.addItem(&account);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&item("Open DeskCaptain", Some(sel!(open:)), ""));
+        menu.addItem(&item("Open DeskPincer", Some(sel!(open:)), ""));
         menu.addItem(&item("New Conversation", Some(sel!(newChat:)), ""));
         let model_item = item("Model", None, "");
         let model_menu = NSMenu::new(mtm);
@@ -436,7 +484,7 @@ impl Ui {
             .iter()
             .enumerate()
             .map(|(n, model)| {
-                let i = item(model.title, Some(sel!(pickVoice:)), "");
+                let i = item(&model.title(), Some(sel!(pickVoice:)), "");
                 i.setTag(n as isize);
                 voice_menu.addItem(&i);
                 i
@@ -445,7 +493,7 @@ impl Ui {
         voice_item.setSubmenu(Some(&voice_menu));
         menu.addItem(&voice_item);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&item("Quit DeskCaptain", Some(sel!(quit:)), "q"));
+        menu.addItem(&item("Quit DeskPincer", Some(sel!(quit:)), "q"));
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(b) = status_item.button(mtm) {
             let data = NSData::with_bytes(include_bytes!("../../icons/tray.png"));
@@ -454,7 +502,7 @@ impl Ui {
                 image.setTemplate(true);
                 b.setImage(Some(&image));
             }
-            b.setToolTip(Some(ns_string!("DeskCaptain")));
+            b.setToolTip(Some(ns_string!("DeskPincer")));
         }
         status_item.setMenu(Some(&menu));
 
@@ -476,13 +524,13 @@ impl Ui {
         NSApplication::sharedApplication(mtm).setMainMenu(Some(&main));
 
         let ui = Ui {
-            mtm, ctl, panel, body, scroll, reply, spinner, status, stop, question, allow, deny, line, input, mic, voices, overlay, border, ring, marks,
+            mtm, ctl: ctl.clone(), panel, body, scroll, reply, spinner, status, stop, question, allow, deny, line, input, mic, arrow, voices, overlay, border, ring, marks,
             account, models, _status_item: status_item, controller,
-            voice: RefCell::new(Voice::Off), voice_count: Cell::new(0), downloading: Cell::new(None),
+            talk: Talk::new(agent, ctl.clone(), settings.clone()),
+            history: RefCell::default(), expanded: Cell::new(false), written: RefCell::default(),
             view: RefCell::new(View { reply: String::new(), status: None, question: None }),
         };
         ui.tick_model(&settings.lock().unwrap().model);
-        ui.tick_voice(settings.lock().unwrap().voice_model.as_deref());
         ui.show_voice();
         ui.place();
         ui.layout();
@@ -495,16 +543,6 @@ impl Ui {
         }
     }
 
-    fn tick_voice(&self, id: Option<&str>) {
-        for (item, model) in self.voices.iter().zip(&voice::MODELS) {
-            item.setState(if Some(model.id) == id { NSControlStateValueOn } else { NSControlStateValueOff });
-        }
-    }
-
-    fn settings(&self) -> Settings {
-        self.controller.ivars().settings.lock().unwrap().clone()
-    }
-
     fn send_input(&self) {
         let text = self.input.stringValue().to_string();
         if text.trim().is_empty() || !self.permitted() {
@@ -512,174 +550,17 @@ impl Ui {
         }
         self.input.setStringValue(ns_string!(""));
         self.let_go();
-        self.controller.ivars().agent.send(text.trim().to_string());
+        self.send(text.trim().to_string());
     }
 
-    /// Tells the user something without touching the state of the work.
-    fn say(&self, text: String) {
-        self.view.borrow_mut().reply = text;
-        self.panel.orderFrontRegardless();
-        self.layout();
-    }
-
-    /// Downloads the model if needed, then uses it from now on.
-    fn pick_voice(&self, model: &'static voice::Model) {
-        if self.downloading.get().is_some() {
-            return self.say("Another voice model is still downloading.".into());
+    fn mic_look(&self) -> (&str, Retained<NSColor>, &str) {
+        if self.talk.is_on() {
+            ("mic.fill", NSColor::systemRedColor(), "Turn the microphone off")
+        } else if self.talk.is_downloading() {
+            ("arrow.down.circle", NSColor::secondaryLabelColor(), "Downloading for voice")
+        } else {
+            ("mic", NSColor::secondaryLabelColor(), "Speak instead of typing")
         }
-        if model.installed() {
-            return self.use_voice(model);
-        }
-        self.downloading.set(Some(0));
-        self.show_voice();
-        self.show();
-        std::thread::spawn(move || {
-            let done = model.download(|percent| {
-                on_ui(move |ui| {
-                    if ui.downloading.get().is_some_and(|p| p != percent) {
-                        ui.downloading.set(Some(percent));
-                        ui.show_voice();
-                    }
-                })
-            });
-            on_ui(move |ui| {
-                ui.downloading.set(None);
-                ui.show_voice();
-                match done {
-                    Ok(()) => ui.use_voice(model),
-                    Err(e) => ui.say(e.to_string()),
-                }
-            });
-        });
-    }
-
-    fn use_voice(&self, model: &voice::Model) {
-        {
-            let mut s = self.controller.ivars().settings.lock().unwrap();
-            s.voice_model = Some(model.id.into());
-            let _ = s.save();
-        }
-        self.tick_voice(Some(model.id));
-        self.say(match voice::engine() {
-            Ok(_) => "Voice is ready. Click the microphone and speak. Press Return to send, or click again to check the text first.".into(),
-            Err(e) => e.to_string(),
-        });
-    }
-
-    /// The microphone button and its shortcut: starts listening, or stops and shows the text.
-    fn press_voice(&self) {
-        self.show();
-        if !self.finish_voice(false) {
-            if let Err(e) = self.start_voice() {
-                self.say(e.to_string());
-            }
-        }
-    }
-
-    fn start_voice(&self) -> anyhow::Result<()> {
-        if self.downloading.get().is_some() {
-            return Ok(());
-        }
-        voice::engine()?;
-        if !self.settings().voice_model.as_deref().and_then(voice::model).is_some_and(|m| m.installed()) {
-            anyhow::bail!("To speak instead of typing, choose a model under Voice in the menu bar icon. It downloads once and then runs on this Mac.");
-        }
-        match voice::allowed() {
-            Some(true) => {}
-            Some(false) => anyhow::bail!("DeskCaptain may not use the microphone. Turn it on in System Settings › Privacy & Security › Microphone."),
-            None => {
-                voice::request_access(|| {
-                    on_ui(|ui| {
-                        if voice::allowed() == Some(true) && matches!(*ui.voice.borrow(), Voice::Off) {
-                            ui.press_voice();
-                        }
-                    })
-                });
-                return Ok(());
-            }
-        }
-        let recording = Recording::start()?;
-        self.voice.replace(Voice::Recording(recording));
-        self.show_voice();
-        Ok(())
-    }
-
-    /// Ends the recording and has it written out. Returns false if there was none.
-    fn finish_voice(&self, send: bool) -> bool {
-        let id = self.voice_count.get() + 1;
-        let recording = match self.voice.replace(Voice::Off) {
-            Voice::Off => return false,
-            Voice::Writing { id, send: before } => {
-                self.voice.replace(Voice::Writing { id, send: send || before });
-                return true;
-            }
-            Voice::Recording(r) => r,
-        };
-        self.voice_count.set(id);
-        self.voice.replace(Voice::Writing { id, send });
-        self.show_voice();
-        let sound = recording.finish();
-        let settings = self.settings();
-        std::thread::spawn(move || {
-            let hint = format!("DeskCaptain, Claude, {}.", apps::front().map(|a| a.name).unwrap_or_default());
-            let text = match settings.voice_model.as_deref().and_then(voice::model) {
-                Some(model) => voice::transcribe(&sound, model, &settings.voice_language, &hint),
-                None => Err(anyhow::anyhow!("No voice model is chosen.")),
-            };
-            drop(sound);
-            on_ui(move |ui| ui.heard(id, text));
-        });
-        true
-    }
-
-    fn heard(&self, id: u64, text: anyhow::Result<String>) {
-        let send = match *self.voice.borrow() {
-            Voice::Writing { id: current, send } if current == id => send,
-            _ => return,
-        };
-        self.voice.replace(Voice::Off);
-        self.show_voice();
-        match text {
-            Ok(text) => {
-                // Goes after anything already typed.
-                let typed = self.input.stringValue().to_string();
-                let all = if typed.trim().is_empty() { text } else { format!("{} {text}", typed.trim_end()) };
-                self.input.setStringValue(&NSString::from_str(&all));
-                if let Some(editor) = self.input.currentEditor() {
-                    editor.setSelectedRange(NSRange::new(all.encode_utf16().count(), 0));
-                }
-                if send {
-                    self.send_input();
-                }
-            }
-            Err(e) => self.say(e.to_string()),
-        }
-    }
-
-    /// Throws the recording away. Returns false if there was none.
-    fn cancel_voice(&self) -> bool {
-        let was_on = !matches!(self.voice.replace(Voice::Off), Voice::Off);
-        self.show_voice();
-        was_on
-    }
-
-    /// Shows in the input row what the microphone is doing.
-    fn show_voice(&self) {
-        let (hint, symbol, color, tip) = match (&*self.voice.borrow(), self.downloading.get()) {
-            (Voice::Recording(_), _) => {
-                ("Listening… Return sends, Esc cancels".to_string(), "stop.circle.fill", NSColor::systemRedColor(), "Stop and check the text")
-            }
-            (Voice::Writing { .. }, _) => ("Writing it down…".into(), "waveform", amber(1.0), "Writing it down"),
-            (Voice::Off, Some(percent)) => {
-                (format!("Downloading voice model… {percent}%"), "arrow.down.circle", NSColor::secondaryLabelColor(), "Downloading the voice model")
-            }
-            (Voice::Off, None) => ("What should I do?".into(), "mic", NSColor::secondaryLabelColor(), "Speak instead of typing"),
-        };
-        self.input.setPlaceholderString(Some(&NSString::from_str(&hint)));
-        let tip = NSString::from_str(tip);
-        self.mic.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&tip)).as_deref());
-        self.mic.setContentTintColor(Some(&color));
-        self.mic.setToolTip(Some(&tip));
     }
 
     /// Puts the panel at the bottom centre of the main display.
@@ -706,13 +587,6 @@ impl Ui {
         self.publish_frame();
     }
 
-    /// Stays visible but hands the keyboard back to the app underneath.
-    fn let_go(&self) {
-        self.panel.orderOut(None);
-        self.panel.orderFrontRegardless();
-        self.ctl.panel_has_keyboard.store(self.panel.isKeyWindow(), SeqCst);
-    }
-
     fn hide(&self) {
         self.panel.orderOut(None);
         self.publish_frame();
@@ -728,12 +602,9 @@ impl Ui {
     }
 
     fn escape(&self) {
-        if self.cancel_voice() {
-            return;
-        }
         if self.ctl.busy.load(SeqCst) || self.ctl.just_stopped() {
             self.let_go()
-        } else {
+        } else if !talk::stop(self) {
             self.hide()
         }
     }
@@ -756,12 +627,13 @@ impl Ui {
             _ => "Screen Recording (to see)",
         };
         self.handle(Event::Problem(format!(
-            "DeskCaptain needs {missing}. Turn it on in System Settings › Privacy & Security, then quit and reopen DeskCaptain from the menu bar."
+            "DeskPincer needs {missing}. Turn it on in System Settings › Privacy & Security, then quit and reopen DeskPincer from the menu bar."
         )));
         false
     }
 
     fn handle(&self, e: Event) {
+        self.history.borrow_mut().record(&e);
         let mut view = self.view.borrow_mut();
         match e {
             Event::Working(what) => {
@@ -771,7 +643,7 @@ impl Ui {
                 view.status = Some(what);
             }
             Event::Reply(text) => view.reply = text,
-            Event::Failed(why) => return eprintln!("deskcaptain: a step failed: {why}"),
+            Event::Failed(why) => eprintln!("deskpincer: a step failed: {why}"),
             Event::Idle => {
                 view.status = None;
                 if !view.reply.is_empty() && !self.panel.isVisible() {
@@ -812,12 +684,83 @@ impl Ui {
         self.show_control(working);
     }
 
+    fn answer(&self, yes: bool) {
+        self.history.borrow_mut().answered(yes, self.view.borrow().question.as_deref());
+        self.ctl.answer(yes);
+    }
+
+    fn toggle_history(&self) {
+        self.expanded.set(!self.expanded.get());
+        self.layout();
+    }
+
+    /// Fills the text view with the last reply or the whole conversation. Returns whether there is anything to show.
+    fn write(&self) -> bool {
+        let entries = if self.expanded.get() {
+            let kept = self.history.borrow().entries().to_vec();
+            if kept.is_empty() { vec![Entry::Note(NOTHING_YET.into())] } else { kept }
+        } else {
+            let reply = self.view.borrow().reply.clone();
+            if reply.is_empty() { vec![] } else { vec![Entry::Claude(reply)] }
+        };
+        let any = !entries.is_empty();
+        // The faint colour is worked out for light or dark, so a change of that counts too.
+        let now = (self.expanded.get(), entries, self.panel.effectiveAppearance().name().to_string());
+        let faint = |alpha| NSColor::labelColor().colorWithAlphaComponent(alpha);
+        if *self.written.borrow() == now {
+            return any;
+        }
+        let all = NSMutableAttributedString::new();
+        for (n, e) in now.1.iter().enumerate() {
+            let (text, size, color, side) = match e {
+                Entry::You(t) => (t.clone(), 14.0, faint(0.8), NSTextAlignment::Right),
+                Entry::Claude(t) => (t.clone(), 14.0, NSColor::labelColor(), NSTextAlignment::Left),
+                Entry::Step(t) | Entry::Note(t) => (if now.0 { format!("•  {t}") } else { t.clone() }, 12.0, faint(0.65), NSTextAlignment::Left),
+                Entry::NewConversation => ("New conversation".into(), 12.0, faint(0.5), NSTextAlignment::Center),
+            };
+            let style = NSMutableParagraphStyle::new();
+            style.setAlignment(side);
+            let small = |e: Option<&Entry>| matches!(e, Some(Entry::Step(_) | Entry::Note(_)));
+            if n + 1 < now.1.len() {
+                style.setParagraphSpacing(if small(Some(e)) && small(now.1.get(n + 1)) { 3.0 } else { 12.0 });
+            }
+            if side == NSTextAlignment::Right {
+                style.setHeadIndent(70.0);
+                style.setFirstLineHeadIndent(70.0);
+            }
+            // Line breaks inside one message must not start a new paragraph, with its spacing.
+            let text = text.replace("\r\n", "\n").replace('\n', "\u{2028}") + if n + 1 < now.1.len() { "\n" } else { "" };
+            let font = NSFont::systemFontOfSize_weight(size, if side == NSTextAlignment::Right { unsafe { NSFontWeightMedium } } else { unsafe { NSFontWeightRegular } });
+            let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
+            let values: [&AnyObject; 3] = [&font, &color, &style];
+            let looks = NSDictionary::from_slices(&keys, &values);
+            let part = unsafe { NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(&text), Some(&looks)) };
+            all.appendAttributedString(&part);
+        }
+        if let Some(storage) = unsafe { self.reply.textStorage() } {
+            storage.setAttributedString(&all);
+        }
+        self.written.replace(now);
+        any
+    }
+
     /// Stacks whatever is currently needed above the input row and grows the panel upwards.
     fn layout(&self) {
+        let open = self.expanded.get();
+        let was_open = self.written.borrow().0;
+        let seen = self.scroll.contentView().bounds();
+        // New messages scroll into view, unless the user is reading further up.
+        let at_end = !was_open || seen.origin.y + seen.size.height >= self.reply.frame().size.height - 4.0;
+        let any = self.write();
         let view = self.view.borrow();
         let inner = WIDTH - 2.0 * PAD;
-        self.input.setFrame(rect(PAD, (ROW - 24.0) / 2.0, inner - 36.0, 24.0));
-        self.mic.setFrame(rect(WIDTH - PAD - 26.0, (ROW - 28.0) / 2.0, 28.0, 28.0));
+        self.input.setFrame(rect(PAD, (ROW - 24.0) / 2.0, inner - 68.0, 24.0));
+        self.mic.setFrame(rect(WIDTH - PAD - 58.0, (ROW - 28.0) / 2.0, 28.0, 28.0));
+        self.arrow.setFrame(rect(WIDTH - PAD - 26.0, (ROW - 28.0) / 2.0, 28.0, 28.0));
+        let (symbol, tip) = if open { ("chevron.down", "Hide the conversation") } else { ("chevron.up", "Show the conversation so far") };
+        let tip = NSString::from_str(tip);
+        self.arrow.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&tip)).as_deref());
+        self.arrow.setToolTip(Some(&tip));
         let mut y = ROW;
 
         let question = view.question.as_deref();
@@ -852,22 +795,26 @@ impl Ui {
             unsafe { self.spinner.stopAnimation(None) };
         }
 
-        self.scroll.setHidden(view.reply.is_empty());
-        if !view.reply.is_empty() {
-            let font = NSFont::systemFontOfSize(14.0);
-            self.reply.setString(&NSString::from_str(&view.reply));
-            self.reply.setFont(Some(&font));
-            self.reply.setTextColor(Some(&NSColor::labelColor()));
-            self.scroll.setFrameSize(NSSize::new(inner, MAX_REPLY));
+        self.scroll.setHidden(!any);
+        if any {
+            let room = self.panel.screen().map_or(MAX_HISTORY, |s| s.visibleFrame().size.height * 0.6);
+            let most = if open { MAX_HISTORY.min(room) } else { MAX_REPLY };
+            self.scroll.setFrameSize(NSSize::new(inner, most));
             let height = unsafe { self.reply.layoutManager().zip(self.reply.textContainer()) }
                 .map(|(manager, container)| {
                     manager.ensureLayoutForTextContainer(&container);
-                    manager.usedRectForTextContainer(&container).size.height
+                    let used = manager.usedRectForTextContainer(&container);
+                    used.origin.y + used.size.height
                 })
-                .unwrap_or(MAX_REPLY);
-            let h = height.ceil().min(MAX_REPLY);
+                .unwrap_or(most);
+            let h = height.ceil().min(most);
             let gap = if status.is_some() { 0.0 } else { 14.0 };
             self.scroll.setFrame(rect(PAD, y + gap, inner, h));
+            // It only learns its new height at the next chance it gets, which is too late for scrolling.
+            self.reply.sizeToFit();
+            if open && at_end {
+                self.reply.scrollRangeToVisible(NSRange::new(self.reply.string().length(), 0));
+            }
             y += gap + h + 14.0;
         }
 

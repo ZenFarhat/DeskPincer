@@ -1,82 +1,155 @@
-# DeskCaptain
+<img src="icons/icon.png" width="128" alt="A crab that is also a monitor">
 
-Tell Claude what to do on your Mac or Windows PC, and watch it happen. Written in Rust, with a native interface on each.
+# DeskPincer
 
-It runs on your Claude subscription by starting the Claude Code you already have installed and signed in to. DeskCaptain never sees your login.
+Tell Claude what to do on your Mac or Windows PC, by typing or by voice, and watch it happen. It reads the screen, moves the mouse and types, in the apps you already use.
+
+- **"Edit this photo in Lightroom so the sky looks more dramatic."** It does the whole edit, checks the result and offers a next step.
+- **"No, the other one."** Correct it at any time. It drops the steps it had planned and follows you.
+- **"Where do I change the font?"** It can circle things on the screen instead of clicking them.
+
+It runs on your Claude subscription, through the Claude Code you already have installed. Written in Rust, with a native interface on each system.
+
+[Privacy](#what-stays-on-your-computer-and-what-is-sent) · [macOS setup](#set-up-on-macos) · [Windows setup](#set-up-on-windows) · [Use](#use) · [Voice](#voice) · [Safety](#safety) · [Settings](#settings) · [Code](#code)
+
+## What stays on your computer and what is sent
+
+DeskPincer itself runs on your computer, but Claude does not. To decide what to do, Claude has to see your screen, so **screenshots and window text go to Anthropic while it works**.
+
+| | Where it goes |
+|---|---|
+| What you type, or say once it is turned into text | **Sent to Anthropic** |
+| Screenshots of the display with the front window. That is the whole display, including other windows and notifications on it | **Sent to Anthropic** |
+| Text from the front window: its app, title, buttons, fields and what is in them | **Sent to Anthropic** |
+| The sound of your voice | Stays local. Kept in memory while it is turned into text, never saved |
+| Clicks, key presses and the safety checks | Local |
+| Conversation | DeskPincer keeps it in memory only and forgets it when you quit. What was already sent is with Anthropic |
+| Settings and voice models | Local, in the [settings folder](#settings) |
+| Your Claude login | Handled by Claude Code. DeskPincer never sees it |
+
+**When it is sent.** Only while Claude works on something you asked for: each time it looks at the screen, and after each set of actions. DeskPincer takes no screenshots while it is idle. With the microphone on, though, anything it hears counts as a request and starts work.
+
+**What is left out.** DeskPincer's own windows are not in the screenshots, and the content of password fields is not in the window text. Anything else you can see, Claude can see, so close what you do not want to share.
+
+**Who it is sent to.** Requests go through Claude Code under your own account, so Anthropic's terms and your account's privacy settings apply. DeskPincer has no server, account or analytics of its own.
+
+**Keeping it out of training.** On a Free, Pro, Max or Ultra plan, your Claude account decides whether Anthropic may train new models on your data, including what DeskPincer sends. Turn it off at [claude.ai/settings/data-privacy-controls](https://claude.ai/settings/data-privacy-controls). Anthropic then keeps the data for 30 days instead of 5 years. It is still sent, because Claude has to see the screen to work. Team, Enterprise and API accounts are not used for training unless the organization opted in. This was the policy in December 2026; [Claude Code's data usage page](https://code.claude.com/docs/en/data-usage) has the current one.
+
+**Other connections.** Choosing a voice model downloads it once from Hugging Face. On Windows, the speech engine comes from the whisper.cpp page on GitHub the same way. Nothing of yours is sent along. Apps and websites that DeskPincer opens for you use the internet as they always do.
 
 ## Set up on macOS
 
-You need macOS 14 or later, Rust, the Xcode command line tools, and Claude Code (run `claude` once to sign in).
+You need:
+
+- macOS 14 or later
+- Rust and the Xcode command line tools
+- Claude Code, signed in (run `claude` once in Terminal)
 
 ```sh
 scripts/bundle.sh
-cp -R dist/DeskCaptain.app /Applications/
-open /Applications/DeskCaptain.app
+cp -R dist/DeskPincer.app /Applications/
+open /Applications/DeskPincer.app
 ```
 
-On first launch, allow DeskCaptain under System Settings › Privacy & Security, in both **Accessibility** (to click and type) and **Screen Recording** (to see). Then quit it from the menu bar and open it again.
+Then allow DeskPincer in System Settings › Privacy & Security, quit it from the menu bar icon and open it again:
+
+| Permission | What for |
+|---|---|
+| Accessibility | To read windows, click and type |
+| Screen Recording | To see the screen |
+| Microphone | Only for voice. macOS asks the first time you use it |
+
+To update, quit DeskPincer, delete the old copy in Applications and run the three commands again.
 
 ## Set up on Windows
 
-You need Windows 10 version 2004 or later, Rust, and Claude Code (run `claude` once to sign in).
+You need:
+
+- Windows 10 version 2004 or later
+- Rust
+- Claude Code, signed in (run `claude` once in a terminal)
 
 ```powershell
 cargo build --release
-.\target\release\deskcaptain.exe
+.\target\release\deskpincer.exe
 ```
 
-It sits in the notification area: click the icon to open the panel, right-click it for the menu. There are no permissions to grant. Windows keeps DeskCaptain away from programs that run as administrator, so it asks you to do those parts.
+It sits in the notification area: click the icon to open the panel, right-click it for the menu. There are no permissions to grant, unless you turned off microphone access for desktop apps and want to use voice. Windows keeps DeskPincer away from programs that run as administrator, so it asks you to do those parts.
 
 ## Use
 
-| | |
-|---|---|
-| Open or hide the panel | Control-Option-Space (Ctrl+Alt+Space on Windows) |
-| Speak instead of typing (macOS) | The microphone in the panel, or Control-Option-V. Return sends what you said, a second click shows it first, Esc cancels |
-| Stop | Esc, or Stop |
-| See the conversation so far (Windows) | The arrow in the panel. Right-click a message to copy it |
-| Change model, start a new conversation, quit | Menu bar icon (right-click the tray icon on Windows) |
+| | macOS | Windows |
+|---|---|---|
+| Open or hide the panel | Control-Option-Space | Ctrl+Alt+Space |
+| Turn the microphone on or off | Control-Option-V, or the microphone in the panel | Ctrl+Alt+V, or the microphone in the panel |
+| Stop the work | Esc, or Stop | Esc, or Stop |
+| Change model, start a new conversation, quit | Menu bar icon | Right-click the tray icon |
+| See the conversation so far | The arrow in the panel. Select text to copy it | The arrow in the panel. Right-click a message to copy it |
 
-You can type another message while it works, to correct or add something. An amber edge around the screen means it has the mouse.
+An amber edge around the screen means it has the mouse. You share one pointer, so moving the mouse can knock a click off target, but does not stop the work unless you turn on [`takeover`](#settings).
 
-## Voice (macOS)
+## Voice
 
-Speech is turned into text on your Mac by [Whisper](https://github.com/ggml-org/whisper.cpp). Nothing you say is uploaded, and each recording is deleted once it has been read; only the text goes to Claude when you send it.
+1. On a Mac, run `brew install whisper-cpp`. On Windows there is nothing to install; the next step also downloads the speech engine.
+2. Choose a model under **Voice** in the icon's menu:
 
-1. `brew install whisper-cpp`
-2. Choose a model under **Voice** in the menu bar icon. It is downloaded once from Hugging Face, checked, and kept in `~/Library/Application Support/DeskCaptain/voice`.
-3. Click the microphone and allow access when macOS asks.
+   | Model | Download | |
+   |---|---|---|
+   | Whisper Large Turbo | 574 MB | Very accurate. Recommended on a Mac |
+   | Whisper Large | 1.1 GB | Most accurate, slow |
+   | Whisper Small | 190 MB | Fastest, but more likely to mishear names. Recommended on Windows |
 
-It works out the language by itself. If it guesses wrong, set `"voice_language"` to a code such as `"en"` in the settings. `"voice_hotkey"` changes the shortcut. On Windows, use the system's own dictation (Win+H) in the panel.
+3. Click the microphone and just talk.
 
-## What it will not do on its own
+Your words appear as you speak if the computer is quick enough, and a pause of a little over a second sends them. While DeskPincer works, it holds still as soon as you start to speak.
+
+- Say **"stop"** to stop the work.
+- Say **"no"** to turn down a question. A yes has to be clicked, because the microphone cannot tell who said it.
+- **Everything it hears counts as said to it.** Turn it off for calls, and use headphones when something is playing. It turns itself off after ten minutes without a word.
+
+[Whisper](https://github.com/ggml-org/whisper.cpp) runs on your computer, and only while the microphone is on. Macs run it on the graphics chip. On Windows it runs on the processor, so the large models can lag. If you have a faster build of `whisper-server`, such as one for an NVIDIA card, set [`whisper_path`](#settings) to it. If the engine does not start on Windows, install the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+
+## Safety
 
 These rules are in the app (`src/guard.rs`), not only in Claude's instructions:
 
-- It asks before it clicks things named Send, Delete, Buy, Pay and similar, before Return in a chat app or terminal, and before anything Claude itself marks as hard to undo. No answer counts as no.
-- It never types into password fields, and stays out of password managers, system permission prompts and privacy and security settings. On Windows it also asks before every click in Settings, and before Enter in File Explorer, search or the Run box, because those can start programs.
-- Claude gets three tools (`look`, `act`, `point`) and no shell or file access.
+- **It asks first** before it clicks things named Send, Delete, Buy, Pay and similar, before Return in a chat app or terminal, and before anything Claude itself marks as hard to undo. No answer counts as no. On Windows it also asks before every click in Settings, and before Enter in File Explorer, search or the Run box, because those can start programs.
+- **It stays out of** password fields, password managers, system permission prompts, and privacy and security settings.
+- **Claude gets three tools**: `look`, `act` and `point`. It has no shell or direct file access.
 
-The rules go by the names on screen, so an unlabelled button can slip through. Web pages and emails can also contain text written to mislead an AI. Keep an eye on it around money, private messages and anything you cannot undo.
-
-While it works, screenshots and window text go to Anthropic through Claude Code, like anything else you send Claude. DeskCaptain leaves its own windows out and does not save screenshots. The conversation history is kept in memory only and is gone when you quit.
+These rules are a safety net, not a guarantee. They go by the names on screen, so an unlabelled button can slip through, and web pages and emails can contain text written to mislead an AI. Keep an eye on it around money, private messages and anything you cannot undo.
 
 ## Settings
 
-`~/Library/Application Support/DeskCaptain/settings.json`, or `%APPDATA%\DeskCaptain\settings.json` on Windows:
+| System | File |
+|---|---|
+| macOS | `~/Library/Application Support/DeskPincer/settings.json` |
+| Windows | `%APPDATA%\DeskPincer\settings.json` |
 
-```json
-{ "model": "sonnet", "effort": "medium", "hotkey": "ctrl+alt+Space", "takeover": false }
-```
+The file appears once you choose a model in the menu; you can also create it yourself. Every setting is optional. Quit and reopen to apply changes.
 
-Add `"claude_path"` if Claude Code is somewhere unusual. `"effort"` can be `low`, `medium` or `high`: lower is quicker, higher makes fewer mistakes. Set `"takeover"` to `true` to stop it whenever you move the mouse, click or type. Quit and reopen to apply changes. If the file has a mistake in it, DeskCaptain says so, uses the defaults and keeps a copy in `settings.broken.json`.
+| Setting | Default | |
+|---|---|---|
+| `model` | `"sonnet"` | `"sonnet"`, `"opus"` or `"haiku"`. Also in the menu |
+| `effort` | `"medium"` | `"low"` is quicker, `"high"` makes fewer mistakes |
+| `hotkey` | `"ctrl+alt+Space"` | Opens or hides the panel |
+| `takeover` | `false` | `true` stops the work whenever you move the mouse, click or type |
+| `claude_path` | | Where Claude Code is, if DeskPincer cannot find it |
+| `voice_model` | | `"turbo"`, `"large"` or `"small"`. Choose it in the menu, which also downloads it |
+| `voice_hotkey` | `"ctrl+alt+KeyV"` | Turns the microphone on or off |
+| `whisper_path` | | Another `whisper-server` to use for voice |
+| `voice_language` | `"auto"` | A code such as `"en"`, if it guesses your language wrong. Also a little faster |
+
+If the file has a mistake in it, DeskPincer says so, uses the defaults and keeps a copy in `settings.broken.json`.
+
+To remove everything, delete the app and this folder. Voice models are in its `voice` folder.
 
 ## Known limits
 
-- On macOS, shortcuts such as Command-A assume a US-style keyboard layout.
-- It sees one display at a time: the one with the front window.
-- Many Windows apps have no classic menu bar, so choosing menu items by name works in fewer of them.
 - It works on the visible desktop, so you cannot use the computer for something else meanwhile.
+- It sees one display at a time: the one with the front window.
+- On macOS, shortcuts such as Command-A assume a US-style keyboard layout.
+- Many Windows apps have no classic menu bar, so choosing menu items by name works in fewer of them.
 
 ## Sharing it
 
@@ -90,8 +163,15 @@ This is meant for your own use with your own plan. Anthropic does not let develo
 | `mcp.rs` | Offers the tools to Claude Code, and only to the copy it started |
 | `desktop.rs` | The three tools |
 | `tree.rs` | Turns a window into the text list Claude reads |
+| `voice.rs` | Turns speech into text |
+| `talk.rs` | What the panel does with the microphone |
+| `history.rs` | The conversation so far |
 | `guard.rs` | What needs a yes, and what is refused |
+| `control.rs` | Stopping, pausing and asking, shared by all the others |
+| `settings.rs` | The settings file |
 | `takeover.rs` | Decides when your mouse or keyboard takes over |
-| `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `process.rs` (starting Claude Code), `voice.rs` (speech to text, macOS), `ui.rs` (panel, overlay and icon) |
+| `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `mic.rs` (microphone), `process.rs` (starting Claude Code and the speech engine), `ui.rs` (panel, overlay and icon) |
 
-`cargo test` runs the tests. `cargo run -- tool look '{}'` tries a tool from a terminal (debug builds only).
+`cargo test` runs the tests. `cargo run -- tool look '{}'` tries a tool from a terminal. This works in debug builds only, and saves its screenshot in the temporary folder.
+
+The icons are drawn from `icons/mark.png` with `swift scripts/icon.swift icons`.

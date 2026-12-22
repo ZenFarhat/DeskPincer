@@ -1,4 +1,4 @@
-//! Screenshots of one display. DeskCaptain's own windows ask Windows to leave them out (see `ui.rs`).
+//! Screenshots of one display. DeskPincer's own windows ask Windows to leave them out (see `ui.rs`).
 
 use crate::geom::{Point, Rect, Size};
 use anyhow::{bail, Result};

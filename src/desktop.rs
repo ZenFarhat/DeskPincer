@@ -238,6 +238,8 @@ impl Desktop {
             "point" => serde_json::from_value(args).map_err(Into::into).and_then(|a| self.point(&mut seen, a)),
             _ => Err(anyhow!("Unknown tool {name}")),
         };
+        // Claude reads new messages together with this result.
+        self.ctl.interrupted.store(false, SeqCst);
         match result {
             Ok(content) => json!({"content": content}),
             Err(e) => json!({"content": [text(e.to_string())], "isError": true}),
@@ -376,8 +378,8 @@ impl Desktop {
     }
 
     fn with_mouse(&self, run: u64, p: Point, f: impl FnOnce() -> Result<()>) -> Result<()> {
-        // Finding the target can take a while in a slow app; the user may have stopped us since.
-        if !self.ctl.live(run) {
+        // Finding the target can take a while in a slow app; the user may have stopped or corrected us since.
+        if !self.ctl.go_on(run) {
             bail!("Stopped.");
         }
         self.ctl.emit(Event::Pointer(p.x, p.y));
@@ -404,9 +406,14 @@ impl Desktop {
                 bail!("The user stopped this. {i} of {total} steps were done.");
             }
             self.ctl.acted.store(true, SeqCst);
-            if let Err(e) = self.step(run, seen, step) {
+            let result = if self.ctl.go_on(run) { self.step(run, seen, step) } else { Err(anyhow!("Stopped.")) };
+            if let Err(e) = result {
                 if !self.ctl.live(run) {
                     bail!("The user stopped this. {i} of {total} steps were done.");
+                }
+                if self.ctl.interrupted.load(SeqCst) {
+                    failure = Some(format!("The user just sent you a message. {i} of {total} steps were done; step {} may be half done and the rest were not. Follow the message.", i + 1));
+                    break;
                 }
                 self.ctl.emit(Event::Failed(e.to_string()));
                 failure = Some(format!("Step {} of {total} failed: {e}\nThe steps before it were done; the ones after it were not.", i + 1));
@@ -462,7 +469,7 @@ impl Desktop {
                 }
                 say("Filling in a field".into());
                 // Select all is safe only inside the field, which the role check above established.
-                if !ctl.live(run) {
+                if !ctl.go_on(run) {
                     bail!("Stopped.");
                 }
                 input::press(&input::parse_combo(input::SELECT_ALL)?)?;
@@ -475,7 +482,7 @@ impl Desktop {
                 if text.is_empty() {
                     return input::press(&input::parse_combo("delete")?);
                 }
-                input::type_text(text, || ctl.live(run) && !ctl.panel_has_keyboard.load(SeqCst))
+                input::type_text(text, || ctl.go_on(run) && !ctl.panel_has_keyboard.load(SeqCst))
             }
             Action::Type { text } => {
                 self.wait_for_keyboard(run)?;
@@ -484,7 +491,7 @@ impl Desktop {
                     bail!("The cursor moved while waiting for the user. Look again.");
                 }
                 say("Typing".into());
-                input::type_text(text, || ctl.live(run) && !ctl.panel_has_keyboard.load(SeqCst))
+                input::type_text(text, || ctl.go_on(run) && !ctl.panel_has_keyboard.load(SeqCst))
             }
             Action::Key { keys, times } => {
                 self.wait_for_keyboard(run)?;
@@ -497,7 +504,7 @@ impl Desktop {
                 // One yes covers one press.
                 let times = if guard::key(&t, &combo) == Verdict::Go { times.unwrap_or(1).clamp(1, 50) } else { 1 };
                 for _ in 0..times {
-                    if !ctl.live(run) {
+                    if !ctl.go_on(run) {
                         bail!("Stopped.");
                     }
                     input::press(&combo)?;
@@ -566,7 +573,12 @@ impl Desktop {
             }
             Action::Wait { ms } => {
                 say("Waiting".into());
-                ctl.wait(run, Duration::from_millis((*ms).min(15_000)));
+                let end = Instant::now() + Duration::from_millis((*ms).min(15_000));
+                while Instant::now() < end {
+                    if !ctl.wait(run, Duration::from_millis(50)) || !ctl.go_on(run) {
+                        bail!("Stopped.");
+                    }
+                }
                 Ok(())
             }
             Action::WaitFor { text, ms } => {
@@ -585,7 +597,7 @@ impl Desktop {
                     if Instant::now() > end {
                         bail!("{text:?} did not appear within {limit} ms.");
                     }
-                    if !ctl.wait(run, Duration::from_millis(150)) {
+                    if !ctl.wait(run, Duration::from_millis(150)) || !ctl.go_on(run) {
                         bail!("Stopped.");
                     }
                 }

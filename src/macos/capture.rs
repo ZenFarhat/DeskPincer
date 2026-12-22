@@ -1,4 +1,4 @@
-//! Screenshots through ScreenCaptureKit, always leaving out DeskCaptain's own windows.
+//! Screenshots through ScreenCaptureKit, always leaving out DeskPincer's own windows.
 
 use anyhow::{anyhow, bail, Result};
 use block2::RcBlock;

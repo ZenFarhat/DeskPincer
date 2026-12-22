@@ -4,13 +4,14 @@ use crate::settings::Settings;
 use anyhow::{anyhow, Result};
 use std::os::fd::AsRawFd;
 pub use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 pub const SIGN_IN: &str = "Claude Code is not signed in. Run “claude” in Terminal, sign in, then try again.";
 
 pub fn settings_folder() -> Result<PathBuf> {
-    Ok(PathBuf::from(std::env::var("HOME")?).join("Library/Application Support/DeskCaptain"))
+    Ok(PathBuf::from(std::env::var("HOME")?).join("Library/Application Support/DeskPincer"))
 }
 
 /// Finds `claude` the way the user's own shell does, since apps do not inherit its PATH.
@@ -67,4 +68,53 @@ pub fn parent(pid: u32) -> Option<u32> {
     let got = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut _, size) };
     // Process 1 adopts orphans, so it says nothing about who started them.
     (got == size && info.pbi_ppid > 1).then_some(info.pbi_ppid)
+}
+
+pub fn curl() -> Command {
+    Command::new("/usr/bin/curl")
+}
+
+pub fn sha256(path: &Path) -> Result<String> {
+    let out = Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(path).output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or_default().to_string())
+}
+
+pub const WHISPER_HELP: &str = "Try “brew upgrade whisper-cpp” in Terminal.";
+
+pub fn find_whisper(settings: &Settings) -> Result<PathBuf> {
+    settings
+        .whisper_path
+        .clone()
+        .into_iter()
+        .chain(["/opt/homebrew/bin/whisper-server".into(), "/usr/local/bin/whisper-server".into()])
+        .find(|p| p.exists())
+        .ok_or_else(|| anyhow!("Voice needs whisper.cpp. Run “brew install whisper-cpp” in Terminal, then try again."))
+}
+
+/// Homebrew does this here.
+pub fn install_whisper(_: impl Fn(u64)) -> Result<()> {
+    Ok(())
+}
+
+/// A program that runs for as long as this value lives.
+pub struct Helper(Child);
+
+impl Helper {
+    pub fn start<'a>(program: &Path, args: impl Iterator<Item = &'a OsStr>) -> Result<Self> {
+        // The shell ends the program when our end of its input closes, so it never outlives us, even after a crash.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "\"$@\" & helper=$!; read -r _; kill $helper", "sh"]).arg(program).args(args);
+        Ok(Helper(c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?))
+    }
+
+    pub fn running(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
 }

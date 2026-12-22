@@ -3,9 +3,9 @@ pub mod ax;
 pub mod capture;
 pub mod hooks;
 pub mod input;
+pub mod mic;
 pub mod process;
 pub mod ui;
-pub mod voice;
 
 pub fn prepare() {
     // Set on the system-wide element, the time limit holds for every element of every app.

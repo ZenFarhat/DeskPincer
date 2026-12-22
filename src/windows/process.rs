@@ -1,11 +1,13 @@
 //! Finding and starting Claude Code, and knowing who is on the other end of the socket.
 
 use crate::settings::Settings;
-use anyhow::{anyhow, Result};
+use crate::voice::{self, Download};
+use anyhow::{anyhow, bail, Result};
+use std::ffi::OsStr;
 use std::os::windows::io::{AsRawHandle, AsRawSocket};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 pub use uds_windows::{UnixListener, UnixStream};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::Networking::WinSock::{WSAIoctl, SOCKET};
@@ -16,7 +18,7 @@ use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, CREATE_NO_
 pub const SIGN_IN: &str = "Claude Code is not signed in. Run “claude” in a terminal, sign in, then try again.";
 
 pub fn settings_folder() -> Result<PathBuf> {
-    Ok(PathBuf::from(std::env::var("APPDATA")?).join("DeskCaptain"))
+    Ok(PathBuf::from(std::env::var("APPDATA")?).join("DeskPincer"))
 }
 
 /// npm installs `claude.cmd`, which cannot take a prompt with line breaks. Use what it starts.
@@ -135,13 +137,105 @@ pub fn parent(pid: u32) -> Option<u32> {
     (up != 0 && started(up)? <= started(pid)?).then_some(up)
 }
 
+/// One of the programs that come with Windows, without a console window.
+fn system(name: &str) -> Command {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let mut c = Command::new(PathBuf::from(root).join("System32").join(name));
+    c.creation_flags(CREATE_NO_WINDOW.0);
+    c
+}
+
+pub fn curl() -> Command {
+    system("curl.exe")
+}
+
+pub fn sha256(path: &Path) -> Result<String> {
+    let out = system("certutil.exe").arg("-hashfile").arg(path).arg("SHA256").output()?;
+    // The lines around it are in the user's language.
+    hash_in(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| anyhow!("Windows could not check the download."))
+}
+
+fn hash_in(text: &str) -> Option<String> {
+    text.lines().map(|l| l.replace(' ', "").trim().to_lowercase()).find(|l| l.len() == 64 && l.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The official build of whisper.cpp. Its version is part of the folder's name, so a newer one replaces it.
+const WHISPER: Download = if cfg!(target_arch = "aarch64") {
+    Download {
+        url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cpu-arm64.zip",
+        bytes: 4_379_517,
+        sha256: "4e522946827dcbc517d3cd7ee8d6cfe760e8143076924ac8513622694aa3ccfd",
+    }
+} else {
+    Download {
+        url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
+        bytes: 9_168_428,
+        sha256: "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
+    }
+};
+pub const WHISPER_HELP: &str = "It needs the Microsoft Visual C++ Redistributable, which you can get from aka.ms/vs/17/release/vc_redist.x64.exe (vc_redist.arm64.exe on ARM).";
+
+fn whisper_folder() -> Result<PathBuf> {
+    Ok(voice::folder()?.join("whisper-b5907"))
+}
+
+pub fn find_whisper(settings: &Settings) -> Result<PathBuf> {
+    let own = whisper_folder()?.join("Release").join("whisper-server.exe");
+    settings.whisper_path.clone().into_iter().chain([own]).find(|p| p.is_file()).ok_or_else(|| {
+        anyhow!("To speak instead of typing, right-click the DeskPincer icon and choose a model under Voice. It downloads once and then runs on this PC.")
+    })
+}
+
+pub fn install_whisper(progress: impl Fn(u64)) -> Result<()> {
+    let folder = whisper_folder()?;
+    let (zip, new) = (folder.with_extension("zip"), folder.with_extension("new"));
+    voice::fetch(&WHISPER, &zip, &progress)?;
+    let _ = std::fs::remove_dir_all(&new);
+    std::fs::create_dir_all(&new)?;
+    let done = system("tar.exe").arg("-xf").arg(&zip).arg("-C").arg(&new).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    let _ = std::fs::remove_file(&zip);
+    if !done.success() {
+        bail!("The speech engine could not be unpacked. Choose the model again to retry.");
+    }
+    // Only a complete folder gets the final name.
+    let _ = std::fs::remove_dir_all(&folder);
+    Ok(std::fs::rename(new, folder)?)
+}
+
+/// A program that runs for as long as this value lives.
+pub struct Helper(Child, Leash);
+
+impl Helper {
+    pub fn start<'a>(program: &Path, args: impl Iterator<Item = &'a OsStr>) -> Result<Self> {
+        let mut c = Command::new(program);
+        c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0);
+        if let Some(folder) = program.parent() {
+            c.current_dir(folder);
+        }
+        let child = c.spawn()?;
+        let leash = Leash::on(&child);
+        Ok(Helper(child, leash))
+    }
+
+    pub fn running(&mut self) -> bool {
+        matches!(self.0.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        self.1.end(&mut self.0);
+        let _ = self.0.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_socket_names_its_peer() {
-        let path = std::env::temp_dir().join(format!("deskcaptain-test-{}.sock", std::process::id()));
+        let path = std::env::temp_dir().join(format!("deskpincer-test-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).unwrap();
         let _client = UnixStream::connect(&path).unwrap();
@@ -149,6 +243,17 @@ mod tests {
         assert_eq!(peer_pid(&server), Some(std::process::id()));
         std::fs::remove_file(&path).unwrap();
         assert!(UnixStream::connect(&path).is_err());
+    }
+
+    #[test]
+    fn hashes_are_found_in_any_language() {
+        let hash = "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b";
+        assert_eq!(hash_in(&format!("SHA256-Hash von a.zip:\r\n{hash}\r\nCertUtil: fertig.\r\n")).as_deref(), Some(hash));
+        assert_eq!(hash_in("CertUtil: error"), None);
+        let file = std::env::temp_dir().join(format!("deskpincer-hash-{}", std::process::id()));
+        std::fs::write(&file, "abc").unwrap();
+        assert_eq!(sha256(&file).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

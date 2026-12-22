@@ -5,10 +5,13 @@ mod control;
 mod desktop;
 mod geom;
 mod guard;
+mod history;
 mod mcp;
 mod settings;
+mod talk;
 mod takeover;
 mod tree;
+mod voice;
 
 #[cfg(target_os = "macos")]
 #[path = "macos/mod.rs"]
@@ -17,10 +20,10 @@ mod platform;
 #[path = "windows/mod.rs"]
 mod platform;
 #[cfg(not(any(target_os = "macos", windows)))]
-compile_error!("DeskCaptain runs on macOS and Windows only.");
+compile_error!("DeskPincer runs on macOS and Windows only.");
 
 // Both platforms offer the same modules, so the rest of the app does not care which one it is on.
-use platform::{apps, ax, capture, hooks, input, process, ui};
+use platform::{apps, ax, capture, hooks, input, mic, process, ui};
 
 use control::Control;
 use std::sync::Arc;
@@ -30,7 +33,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("mcp-bridge") => mcp::bridge(args.get(2).map(String::as_str).unwrap_or("")),
-        // For debugging: run one tool from a terminal, e.g. `deskcaptain tool look '{}'`.
+        // For debugging: run one tool from a terminal, e.g. `deskpincer tool look '{}'`.
         // There is nobody to ask here, so anything that needs a yes is refused.
         // Debug builds only: in the real app, other programs could use this to borrow its permissions.
         #[cfg(debug_assertions)]
@@ -55,7 +58,7 @@ fn main() -> anyhow::Result<()> {
                         println!("{t}");
                     } else if let Some(data) = part["data"].as_str() {
                         use base64::Engine;
-                        let file = std::env::temp_dir().join(format!("deskcaptain-look-{i}.jpg"));
+                        let file = std::env::temp_dir().join(format!("deskpincer-look-{i}.jpg"));
                         std::fs::write(&file, base64::engine::general_purpose::STANDARD.decode(data)?)?;
                         println!("image: {}", file.display());
                     }
@@ -78,7 +81,7 @@ fn app() -> anyhow::Result<()> {
     ctl.takeover.store(settings.lock().unwrap().takeover, std::sync::atomic::Ordering::SeqCst);
     let socket = mcp::socket_path();
     if mcp::already_running(&socket) {
-        eprintln!("DeskCaptain is already running. Look for its icon.");
+        eprintln!("DeskPincer is already running. Look for its icon.");
         #[cfg(windows)]
         ui::show_running();
         return Ok(());
@@ -99,17 +102,15 @@ fn app() -> anyhow::Result<()> {
     let mut notes: Vec<String> = settings_note.into_iter().collect();
     let wanted = settings.lock().unwrap().clone();
     if let Err(e) = register(&wanted.hotkey) {
-        notes.push(format!("{e} Click the DeskCaptain icon instead."));
+        notes.push(format!("{e} Click the DeskPincer icon instead."));
     }
-    #[cfg(target_os = "macos")]
     let voice = register(&wanted.voice_hotkey).map_err(|e| notes.push(format!("{e} Click the microphone in the panel instead."))).ok();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
         if e.state != HotKeyState::Pressed {
             return;
         }
-        #[cfg(target_os = "macos")]
         if voice == Some(e.id) {
-            return ui::toggle_voice();
+            return ui::on_ui(talk::press);
         }
         ui::toggle();
     }));

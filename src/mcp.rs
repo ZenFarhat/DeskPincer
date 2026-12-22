@@ -1,6 +1,6 @@
 //! Serves the desktop tools to Claude Code over MCP.
 //!
-//! Claude Code starts `deskcaptain mcp-bridge <socket>`, which only copies bytes to the running
+//! Claude Code starts `deskpincer mcp-bridge <socket>`, which only copies bytes to the running
 //! app. The app does the work itself, because it is the one with the system permissions.
 
 use crate::desktop::{tool_list, Desktop};
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 pub fn socket_path() -> PathBuf {
-    std::env::temp_dir().join("deskcaptain.sock")
+    std::env::temp_dir().join("deskpincer.sock")
 }
 
 pub fn already_running(path: &Path) -> bool {
@@ -29,7 +29,7 @@ pub fn serve(path: &Path, desktop: Arc<Desktop>, claude_pid: Arc<AtomicU32>) -> 
         for stream in listener.incoming().flatten() {
             let root = claude_pid.load(SeqCst);
             if root == 0 || !peer_pid(&stream).is_some_and(|p| descends_from(p, root)) {
-                eprintln!("deskcaptain: refused a connection from an unknown process");
+                eprintln!("deskpincer: refused a connection from an unknown process");
                 continue;
             }
             let desktop = desktop.clone();
@@ -75,7 +75,7 @@ fn answer(message: &Value, desktop: &Desktop) -> Option<Value> {
         "initialize" => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "deskcaptain", "version": env!("CARGO_PKG_VERSION")}
+            "serverInfo": {"name": "deskpincer", "version": env!("CARGO_PKG_VERSION")}
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tool_list()}),

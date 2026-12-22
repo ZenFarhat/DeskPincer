@@ -1,6 +1,9 @@
 //! What was said and done since the app started. Kept in memory only.
 
+use crate::control::Event;
+
 const KEPT: usize = 300;
+pub const NOTHING_YET: &str = "Nothing yet. What you ask for and what gets done will show up here.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
@@ -26,6 +29,24 @@ impl History {
         if self.0.len() > KEPT {
             self.0.drain(..self.0.len() - KEPT);
         }
+    }
+
+    /// Keeps what is worth reading again.
+    pub fn record(&mut self, e: &Event) {
+        self.add(match e {
+            Event::Working(what) if !matches!(what.as_str(), "Thinking" | "Looking at the screen") => Entry::Step(what.clone()),
+            Event::Reply(text) if text.is_empty() => Entry::NewConversation,
+            Event::Reply(text) => Entry::Claude(text.clone()),
+            Event::Failed(why) => Entry::Step(format!("That did not work: {}", crate::tree::clip(why, 160))),
+            Event::Stopped(why) => Entry::Note(why.clone()),
+            Event::Problem(text) => Entry::Note(text.clone()),
+            _ => return,
+        });
+    }
+
+    pub fn answered(&mut self, yes: bool, question: Option<&str>) {
+        let question = question.unwrap_or_default().replace('\n', " ");
+        self.add(Entry::Note(format!("You {}: {question}", if yes { "allowed" } else { "did not allow" })));
     }
 
     pub fn entries(&self) -> &[Entry] {

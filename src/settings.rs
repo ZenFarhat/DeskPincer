@@ -11,13 +11,16 @@ pub struct Settings {
     pub hotkey: String,
     /// Whether moving the mouse, clicking or typing stops the agent. Esc always does.
     pub takeover: bool,
-    /// The chosen speech model, see `voice.rs`. None until the user picks one. Voice is macOS only for now.
+    /// The chosen speech model, see `voice.rs`. None until the user picks one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_model: Option<String>,
     pub voice_hotkey: String,
     /// Such as "en" or "de"; "auto" works it out from the recording.
     pub voice_language: String,
-    /// Set only if DeskCaptain cannot find Claude Code by itself.
+    /// Another whisper-server to use, such as one built for the graphics card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whisper_path: Option<PathBuf>,
+    /// Set only if DeskPincer cannot find Claude Code by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_path: Option<PathBuf>,
 }
@@ -32,6 +35,7 @@ impl Default for Settings {
             voice_model: None,
             voice_hotkey: "ctrl+alt+KeyV".into(),
             voice_language: "auto".into(),
+            whisper_path: None,
             claude_path: None,
         }
     }
@@ -41,6 +45,11 @@ impl Settings {
     /// Also Claude Code's working folder, so it starts somewhere with none of the user's files.
     pub fn folder() -> Result<PathBuf> {
         let dir = crate::process::settings_folder()?;
+        // The app's earlier name. Settings and voice models move along.
+        let old = dir.with_file_name("DeskCaptain");
+        if !dir.exists() && old.exists() {
+            let _ = std::fs::rename(old, &dir);
+        }
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -79,7 +88,7 @@ mod tests {
 
     #[test]
     fn a_broken_file_is_reported_and_kept() {
-        let dir = std::env::temp_dir().join(format!("deskcaptain-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deskpincer-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(Settings::load_from(&dir).1.is_none(), "a missing file is normal");
         std::fs::write(dir.join("settings.json"), r#"{"model": "opus"}"#).unwrap();

@@ -38,6 +38,10 @@ pub struct Control {
     /// True once the current turn has used the mouse or keyboard.
     pub acted: AtomicBool,
     pub confirming: AtomicBool,
+    /// The user is speaking: hold still until it is clear what they want.
+    pub paused: AtomicBool,
+    /// The user sent a message that Claude has not seen, so steps planned before it may be wrong now.
+    pub interrupted: AtomicBool,
     /// Whether any touch of the mouse or keyboard stops the agent, see `Settings::takeover`.
     pub takeover: AtomicBool,
     pub panel_has_keyboard: AtomicBool,
@@ -55,6 +59,8 @@ impl Control {
             busy: AtomicBool::new(false),
             acted: AtomicBool::new(false),
             confirming: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
             takeover: AtomicBool::new(false),
             panel_has_keyboard: AtomicBool::new(false),
             panel_frame: Mutex::new(None),
@@ -96,6 +102,17 @@ impl Control {
     pub fn release(&self) {
         self.halted.store(false, SeqCst);
         self.acted.store(false, SeqCst);
+        self.interrupted.store(false, SeqCst);
+    }
+
+    /// Holds still while the user speaks. Returns false if the next step should not happen,
+    /// because of a stop or because of what they said.
+    pub fn go_on(&self, run: u64) -> bool {
+        let end = Instant::now() + Duration::from_secs(90);
+        while self.paused.load(SeqCst) && self.live(run) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        self.live(run) && !self.interrupted.load(SeqCst)
     }
 
     /// Sleeps in small steps. Returns false if the run was stopped meanwhile.
@@ -166,6 +183,27 @@ mod tests {
         let start = Instant::now();
         assert!(!c.confirm("Send?", Duration::from_secs(5)));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn speaking_holds_the_next_step_and_a_message_cancels_it() {
+        let c = Arc::new(Control::new(|_| {}));
+        let run = c.run_id();
+        assert!(c.go_on(run));
+        for said in [false, true] {
+            c.paused.store(true, SeqCst);
+            let c2 = c.clone();
+            let step = std::thread::spawn(move || c2.go_on(run));
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(!step.is_finished());
+            c.interrupted.store(said, SeqCst);
+            c.paused.store(false, SeqCst);
+            assert_eq!(step.join().unwrap(), !said);
+        }
+        // A stop does not wait for the end of the sentence.
+        c.paused.store(true, SeqCst);
+        c.halt();
+        assert!(!c.go_on(run));
     }
 
     #[test]

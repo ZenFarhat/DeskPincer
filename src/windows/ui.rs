@@ -1,14 +1,16 @@
 //! The panel you type in, the overlay that shows what the agent is doing, and the tray icon.
 //! Everything here runs on the main thread; other threads reach it through `post`.
 
-use super::history::{Entry, History};
 use super::motion::{self, Glide};
 use super::paint::{self, font, measure, rect, wide, Canvas, AMBER, INK};
 use super::{apps, capture};
 use crate::agent::Agent;
 use crate::control::{Control, Event, Mark};
 use crate::geom::{Point, Rect};
+use crate::history::{Entry, History, NOTHING_YET};
 use crate::settings::Settings;
+use crate::talk::{self, Panel as _, Talk};
+use crate::voice;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
@@ -37,7 +39,7 @@ const EDGE: f64 = 14.0;
 const ROUND: f64 = 12.0;
 const MODELS: [(&str, &str); 3] = [("sonnet", "Sonnet (recommended)"), ("opus", "Opus (more careful, slower)"), ("haiku", "Haiku (fastest)")];
 
-const PANEL_CLASS: PCWSTR = w!("DeskCaptainPanel");
+const PANEL_CLASS: PCWSTR = w!("DeskPincerPanel");
 const EVENTS: u32 = WM_APP + 1;
 const TOGGLE: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
@@ -48,6 +50,7 @@ const OPEN: usize = 1;
 const NEW_CHAT: usize = 2;
 const QUIT: usize = 3;
 const MODEL: usize = 10;
+const VOICE: usize = 20;
 
 thread_local! {
     static UI: OnceCell<Ui> = const { OnceCell::new() };
@@ -55,7 +58,8 @@ thread_local! {
 
 /// The panel's window, for other threads.
 static PANEL: AtomicIsize = AtomicIsize::new(0);
-static QUEUE: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+static QUEUE: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+type Job = Box<dyn FnOnce(&Ui) + Send>;
 
 fn wake(message: u32) {
     let hwnd = PANEL.load(SeqCst);
@@ -65,7 +69,12 @@ fn wake(message: u32) {
 }
 
 pub fn post(e: Event) {
-    QUEUE.lock().unwrap().push_back(e);
+    on_ui(move |ui| ui.handle(e));
+}
+
+/// Runs something with the UI, from any thread.
+pub fn on_ui(f: impl FnOnce(&Ui) + Send + 'static) {
+    QUEUE.lock().unwrap().push_back(Box::new(f));
     wake(EVENTS);
 }
 
@@ -104,6 +113,7 @@ enum Button {
     Allow,
     Deny,
     History,
+    Mic,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -145,7 +155,7 @@ struct Moves {
     scroll: Glide,
     /// The arrow turning when the history opens.
     open: Glide,
-    hover: [Glide; 4],
+    hover: [Glide; 5],
     ring: [Glide; 2],
     /// The amber edge and ring appearing and disappearing.
     glow: Glide,
@@ -160,7 +170,7 @@ impl Moves {
             fade: unit(0.09),
             scroll: Glide::new(0.0, 0.07, 0.5),
             open: unit(0.06),
-            hover: [unit(0.04); 4],
+            hover: [unit(0.04); 5],
             ring: [Glide::new(0.0, 0.05, 0.5); 2],
             glow: unit(0.09),
         }
@@ -225,7 +235,8 @@ struct Overlay {
     picture: Option<Canvas>,
 }
 
-struct Ui {
+pub struct Ui {
+    talk: Talk,
     agent: Arc<Agent>,
     ctl: Arc<Control>,
     settings: Arc<Mutex<Settings>>,
@@ -267,8 +278,8 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
     let ui = match Ui::build(agent.clone(), ctl, settings) {
         Ok(ui) => ui,
         Err(e) => {
-            let text = HSTRING::from(format!("DeskCaptain could not start: {e}"));
-            unsafe { MessageBoxW(None, &text, w!("DeskCaptain"), MB_ICONERROR) };
+            let text = HSTRING::from(format!("DeskPincer could not start: {e}"));
+            unsafe { MessageBoxW(None, &text, w!("DeskPincer"), MB_ICONERROR) };
             return;
         }
     };
@@ -334,6 +345,51 @@ fn text_in(hwnd: HWND) -> String {
     }
 }
 
+impl talk::Panel for Ui {
+    fn talk(&self) -> &Talk {
+        &self.talk
+    }
+
+    fn say(&self, text: String) {
+        self.history.borrow_mut().add(Entry::Note(text.clone()));
+        self.view.borrow_mut().reply = text;
+        self.moves.borrow_mut().fade.jump(0.0);
+        self.arrange();
+        self.raise();
+    }
+
+    fn appear(&self) {
+        self.raise();
+        self.publish_frame();
+    }
+
+    /// Stays visible but hands the keyboard back to the app underneath.
+    fn let_go(&self) {
+        if self.has_keyboard() {
+            if let Some(h) = apps::front_hwnd() {
+                apps::activate(h);
+            }
+        }
+        self.ctl.panel_has_keyboard.store(self.has_keyboard(), SeqCst);
+    }
+
+    fn field_is_empty(&self) -> bool {
+        text_in(self.input).trim().is_empty()
+    }
+
+    fn send(&self, text: String) {
+        self.history.borrow_mut().add(Entry::You(text.clone()));
+        self.agent.send(text);
+    }
+
+    fn show_voice(&self) {
+        // The hint is painted by the text field, the button by the panel.
+        let _ = unsafe { InvalidateRect(Some(self.input), None, true) };
+        self.changed.set(true);
+        self.animate();
+    }
+}
+
 impl Ui {
     fn build(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>) -> windows::core::Result<Ui> {
         unsafe {
@@ -349,12 +405,12 @@ impl Ui {
                 ..Default::default()
             };
             RegisterClassW(&class(PANEL_CLASS, panel_proc, WNDCLASS_STYLES(0)));
-            RegisterClassW(&class(w!("DeskCaptainOverlay"), glass_proc, WNDCLASS_STYLES(0)));
-            RegisterClassW(&class(w!("DeskCaptainInput"), host_proc, WNDCLASS_STYLES(0)));
+            RegisterClassW(&class(w!("DeskPincerOverlay"), glass_proc, WNDCLASS_STYLES(0)));
+            RegisterClassW(&class(w!("DeskPincerInput"), host_proc, WNDCLASS_STYLES(0)));
 
             let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
-            let panel = CreateWindowExW(style | WS_EX_NOACTIVATE, PANEL_CLASS, w!("DeskCaptain"), WS_POPUP, 0, 0, 10, 10, None, None, Some(module), None)?;
-            let host = CreateWindowExW(style, w!("DeskCaptainInput"), w!("DeskCaptain input"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, Some(panel), None, Some(module), None)?;
+            let panel = CreateWindowExW(style | WS_EX_NOACTIVATE, PANEL_CLASS, w!("DeskPincer"), WS_POPUP, 0, 0, 10, 10, None, None, Some(module), None)?;
+            let host = CreateWindowExW(style, w!("DeskPincerInput"), w!("DeskPincer input"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, Some(panel), None, Some(module), None)?;
             SetLayeredWindowAttributes(host, COLORREF(0), 0, LWA_ALPHA)?;
             let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
             let input = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!("What should I do?"), style, 0, 0, 10, 10, Some(host), None, Some(module), None)?;
@@ -364,10 +420,10 @@ impl Ui {
             // The overlay never takes a click.
             let glass = |title| {
                 let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
-                CreateWindowExW(style, w!("DeskCaptainOverlay"), title, WS_POPUP, 0, 0, 10, 10, None, None, Some(module), None)
+                CreateWindowExW(style, w!("DeskPincerOverlay"), title, WS_POPUP, 0, 0, 10, 10, None, None, Some(module), None)
             };
-            let overlay = glass(w!("DeskCaptain overlay"))?;
-            let ring = glass(w!("DeskCaptain pointer"))?;
+            let overlay = glass(w!("DeskPincer overlay"))?;
+            let ring = glass(w!("DeskPincer pointer"))?;
             if !super::developing() {
                 for h in [panel, host, overlay, ring] {
                     // Needs Windows 10 version 2004. Before that our windows show up in screenshots.
@@ -375,6 +431,7 @@ impl Ui {
                 }
             }
             let ui = Ui {
+                talk: Talk::new(agent.clone(), ctl.clone(), settings.clone()),
                 agent, ctl, settings, panel, host, input, overlay, ring, icon,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 scale: Cell::new(1.0),
@@ -430,7 +487,7 @@ impl Ui {
             hIcon: self.icon,
             ..Default::default()
         };
-        for (to, from) in d.szTip.iter_mut().zip(wide("DeskCaptain")) {
+        for (to, from) in d.szTip.iter_mut().zip(wide("DeskPincer")) {
             *to = from;
         }
         let _ = unsafe { Shell_NotifyIconW(action, &d) };
@@ -438,7 +495,7 @@ impl Ui {
 
     fn menu(&self) {
         let picked = unsafe {
-            let (Ok(menu), Ok(models)) = (CreatePopupMenu(), CreatePopupMenu()) else { return };
+            let (Ok(menu), Ok(models), Ok(voices)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else { return };
             let add = |m: HMENU, flags, id, title: &str| {
                 let _ = AppendMenuW(m, flags, id, &HSTRING::from(title));
             };
@@ -446,13 +503,18 @@ impl Ui {
             for (n, (id, title)) in MODELS.iter().enumerate() {
                 add(models, if *id == current { MF_STRING | MF_CHECKED } else { MF_STRING }, MODEL + n, title);
             }
+            let chosen = self.talk.chosen();
+            for (n, model) in voice::MODELS.iter().enumerate() {
+                add(voices, if chosen.as_deref() == Some(model.id) { MF_STRING | MF_CHECKED } else { MF_STRING }, VOICE + n, &model.title());
+            }
             add(menu, MF_STRING | MF_GRAYED, 0, &self.account.borrow());
             add(menu, MF_SEPARATOR, 0, "");
-            add(menu, MF_STRING, OPEN, "Open DeskCaptain");
+            add(menu, MF_STRING, OPEN, "Open DeskPincer");
             add(menu, MF_STRING, NEW_CHAT, "New Conversation");
             add(menu, MF_POPUP, models.0 as usize, "Model");
+            add(menu, MF_POPUP, voices.0 as usize, "Voice");
             add(menu, MF_SEPARATOR, 0, "");
-            add(menu, MF_STRING, QUIT, "Quit DeskCaptain");
+            add(menu, MF_STRING, QUIT, "Quit DeskPincer");
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
             // Windows only closes the menu on a click elsewhere if we are in front.
@@ -478,6 +540,10 @@ impl Ui {
                 }
                 self.agent.reset();
             }
+            n if (VOICE..VOICE + voice::MODELS.len()).contains(&n) => {
+                self.let_go();
+                talk::pick(self, &voice::MODELS[n - VOICE]);
+            }
             _ => self.let_go(),
         }
     }
@@ -493,7 +559,7 @@ impl Ui {
     fn place_input(&self) {
         let (left, bottom) = self.anchor.get();
         let line = measure(self.fonts.borrow().input, "Ag", 1000).1;
-        let (row, width) = (self.px(ROW), self.px(WIDTH - 2.0 * PAD - 36.0));
+        let (row, width) = (self.px(ROW), self.px(WIDTH - 2.0 * PAD - 68.0));
         unsafe {
             let _ = SetWindowPos(self.host, None, left + self.px(PAD), bottom - row + (row - line) / 2, width, line, SWP_NOACTIVATE | SWP_NOZORDER);
             let _ = MoveWindow(self.input, 0, 0, width, line, true);
@@ -537,16 +603,6 @@ impl Ui {
         let _ = unsafe { SetFocus(Some(self.input)) };
     }
 
-    /// Stays visible but hands the keyboard back to the app underneath.
-    fn let_go(&self) {
-        if self.has_keyboard() {
-            if let Some(h) = apps::front_hwnd() {
-                apps::activate(h);
-            }
-        }
-        self.ctl.panel_has_keyboard.store(self.has_keyboard(), SeqCst);
-    }
-
     fn hide(&self) {
         self.let_go();
         self.shown.set(false);
@@ -567,7 +623,7 @@ impl Ui {
     fn escape(&self) {
         if self.ctl.busy.load(SeqCst) || self.ctl.just_stopped() {
             self.let_go()
-        } else {
+        } else if !talk::stop(self) {
             self.hide()
         }
     }
@@ -579,23 +635,20 @@ impl Ui {
             return;
         }
         set_text(self.input, "");
-        self.history.borrow_mut().add(Entry::You(text.into()));
         self.let_go();
-        self.agent.send(text.to_string());
+        self.send(text.to_string());
     }
 
     fn click(&self, b: Button) {
-        let question = self.view.borrow().question.clone().unwrap_or_default().replace('\n', " ");
+        let answer = |yes| {
+            self.history.borrow_mut().answered(yes, self.view.borrow().question.as_deref());
+            self.ctl.answer(yes);
+        };
         match b {
             Button::Stop => self.agent.stop("Stopped."),
-            Button::Allow => {
-                self.history.borrow_mut().add(Entry::Note(format!("You allowed: {question}")));
-                self.ctl.answer(true);
-            }
-            Button::Deny => {
-                self.history.borrow_mut().add(Entry::Note(format!("You did not allow: {question}")));
-                self.ctl.answer(false);
-            }
+            Button::Allow => answer(true),
+            Button::Deny => answer(false),
+            Button::Mic => talk::press(self),
             Button::History => {
                 self.expanded.set(!self.expanded.get());
                 self.layout.borrow_mut().long = 0;
@@ -612,22 +665,16 @@ impl Ui {
     fn handle(&self, e: Event) {
         let mut view = self.view.borrow().clone();
         let mut raise = false;
-        let note = |e| self.history.borrow_mut().add(e);
+        self.history.borrow_mut().record(&e);
         match e {
             Event::Working(what) => {
                 if view.status.is_none() {
                     view.reply.clear();
                 }
-                if !matches!(what.as_str(), "Thinking" | "Looking at the screen") {
-                    note(Entry::Step(what.clone()));
-                }
                 view.status = Some(what);
             }
-            Event::Reply(text) => {
-                note(if text.is_empty() { Entry::NewConversation } else { Entry::Claude(text.clone()) });
-                view.reply = text;
-            }
-            Event::Failed(why) => note(Entry::Step(format!("That did not work: {}", crate::tree::clip(&why, 160)))),
+            Event::Reply(text) => view.reply = text,
+            Event::Failed(_) => {}
             Event::Idle => {
                 view.status = None;
                 raise = !view.reply.is_empty() && !self.is_visible();
@@ -636,12 +683,10 @@ impl Ui {
                 view.status = None;
                 view.question = None;
                 view.reply = format!("{why} Tell me when to go on, or what to do instead.");
-                note(Entry::Note(why));
             }
             Event::Problem(text) => {
                 view.status = None;
                 view.question = None;
-                note(Entry::Note(text.clone()));
                 view.reply = text;
                 raise = true;
             }
@@ -716,7 +761,7 @@ impl Ui {
         if self.expanded.get() {
             let history = self.history.borrow();
             if history.entries().is_empty() {
-                add(Style::Step, "Nothing yet. What you ask for and what gets done will show up here.");
+                add(Style::Step, NOTHING_YET);
             }
             for e in history.entries() {
                 match e {
@@ -774,7 +819,10 @@ impl Ui {
         l.line = y;
         l.height = y + px(ROW);
         let top = y + (px(ROW) - tall) / 2;
-        l.buttons.push((Button::History, RECT { left: width - pad - tall + px(6.0), top, right: width - pad + px(6.0), bottom: top + tall }));
+        let right = width - pad + px(6.0);
+        l.buttons.push((Button::History, RECT { left: right - tall, top, right, bottom: top + tall }));
+        let right = right - tall - px(4.0);
+        l.buttons.push((Button::Mic, RECT { left: right - tall, top, right, bottom: top + tall }));
 
         {
             let mut m = self.moves.borrow_mut();
@@ -941,6 +989,18 @@ impl Ui {
             let r = shift(*r);
             let warm = hover[*b as usize];
             let (title, back, text) = match b {
+                Button::Mic => {
+                    p.round_box(boxed(r), 7.0 * s, None, c.button, warm);
+                    let (x, y) = ((r.left + r.right) as f64 / 2.0, (r.top + r.bottom) as f64 / 2.0);
+                    let color = if self.talk.is_on() { RED } else { mix(c.faint, c.text, warm) };
+                    // The capsule, the lower half of a ring around it, and a foot.
+                    p.round_box(rect(x - 2.6 * s, y - 8.0 * s, 5.2 * s, 10.0 * s), 2.6 * s, None, color, 1.0);
+                    p.clip(Some(RECT { top: (y - s).round() as i32, ..inside }));
+                    p.round_box(rect(x - 5.2 * s, y - 7.0 * s, 10.4 * s, 11.6 * s), 5.2 * s, Some(1.5 * s), color, 1.0);
+                    p.clip(Some(inside));
+                    p.line(Point::new(x, y + 4.8 * s), Point::new(x, y + 7.4 * s), 1.5 * s, color);
+                    continue;
+                }
                 Button::Stop => (STOP, c.button, c.text),
                 Button::Allow => (ALLOW, AMBER, INK),
                 Button::Deny => (DENY, c.button, c.text),
@@ -1191,6 +1251,7 @@ impl Ui {
     }
 }
 
+const RED: Color = [232.0, 64.0, 58.0];
 const STOP: &str = "Stop";
 const ALLOW: &str = "Allow once";
 const DENY: &str = "Don’t allow";
@@ -1202,7 +1263,7 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: L
             with_ui(|ui| loop {
                 let next = QUEUE.lock().unwrap().pop_front();
                 match next {
-                    Some(e) => ui.handle(e),
+                    Some(job) => job(ui),
                     None => break,
                 }
             });
@@ -1293,6 +1354,8 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: L
         WM_DESTROY => {
             PANEL.store(0, SeqCst);
             with_ui(|ui| {
+                talk::stop(ui);
+                voice::shut_down();
                 ui.agent.shut_down();
                 ui.tray(NIM_DELETE);
             });
@@ -1385,7 +1448,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, paint::rgb(ui.colors.get().faint));
             let mut r = client(hwnd);
-            DrawTextW(dc, &mut wide("What should I do?"), &mut r, DT_SINGLELINE | DT_NOPREFIX);
+            DrawTextW(dc, &mut wide(&ui.talk.hint()), &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             SelectObject(dc, old);
             ReleaseDC(Some(hwnd), dc);
         });

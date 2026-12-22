@@ -1,9 +1,9 @@
 pub mod apps;
 pub mod ax;
 pub mod capture;
-mod history;
 pub mod hooks;
 pub mod input;
+pub mod mic;
 mod motion;
 mod paint;
 pub mod process;
@@ -21,8 +21,8 @@ pub fn prepare() {
     }
 }
 
-/// Set DESKCAPTAIN_DEV in a debug build to take pictures of our own windows, and to run on a
+/// Set DESKPINCER_DEV in a debug build to take pictures of our own windows, and to run on a
 /// desktop that is not on screen, where screenshots come out black.
 fn developing() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("DESKCAPTAIN_DEV").is_some()
+    cfg!(debug_assertions) && std::env::var_os("DESKPINCER_DEV").is_some()
 }

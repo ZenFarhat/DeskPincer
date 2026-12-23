@@ -112,6 +112,8 @@ DeskPincer starts each provider with its own tools, plugins and MCP servers swit
 
 If you correct Claude Code or Codex while it works, it takes that in as it goes. The others have to stop and start again with your message, which takes a moment longer.
 
+**If it seems slow.** The panel says "Thinking" while it waits for the provider, and "Still thinking" after ten seconds without progress. Most steps take a few seconds, but writing a long text or a busy provider can take half a minute or more. Press Esc to stop. For quicker steps, choose a lighter model in the menu or set [`effort`](#settings) to `"low"`.
+
 ## Use
 
 |                                              | macOS                                            | Windows                                                  |

@@ -1,6 +1,6 @@
 //! What was said and done since the app started. Kept in memory only.
 
-use crate::control::Event;
+use crate::control::{Event, STILL_THINKING, THINKING};
 
 const KEPT: usize = 300;
 pub const NOTHING_YET: &str = "Nothing yet. What you ask for and what gets done will show up here.";
@@ -34,7 +34,7 @@ impl History {
     /// Keeps what is worth reading again.
     pub fn record(&mut self, e: &Event) {
         self.add(match e {
-            Event::Working(what) if !matches!(what.as_str(), "Thinking" | "Looking at the screen") => Entry::Step(what.clone()),
+            Event::Working(what) if !matches!(what.as_str(), THINKING | STILL_THINKING | "Looking at the screen") => Entry::Step(what.clone()),
             Event::Reply(text) if text.is_empty() => Entry::NewConversation,
             Event::Reply(text) => Entry::Reply(text.clone()),
             Event::Failed(why) => Entry::Step(format!("That did not work: {}", crate::tree::clip(why, 160))),

@@ -232,6 +232,7 @@ impl Desktop {
         if self.ctl.halted() {
             return json!({"content": [text("The user stopped this.")], "isError": true});
         }
+        let run = self.ctl.run_id();
         let result = match name {
             "look" => serde_json::from_value(args).map_err(Into::into).and_then(|a| self.look(&mut seen, a)),
             "act" => serde_json::from_value(args).map_err(Into::into).and_then(|a| self.act(&mut seen, a)),
@@ -240,6 +241,10 @@ impl Desktop {
         };
         // The model reads new messages together with this result.
         self.ctl.interrupted.store(false, SeqCst);
+        // Otherwise the panel would go on naming a step that is over.
+        if self.ctl.busy.load(SeqCst) && self.ctl.live(run) {
+            self.ctl.thinking();
+        }
         match result {
             Ok(content) => json!({"content": content}),
             Err(e) => json!({"content": [text(e.to_string())], "isError": true}),

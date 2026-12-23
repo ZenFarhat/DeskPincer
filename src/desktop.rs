@@ -1,4 +1,4 @@
-//! The tools Claude gets: look at the screen, act on it, point at something.
+//! The tools the model gets: look at the screen, act on it, point at something.
 
 use crate::apps::{self, App};
 use crate::ax::El;
@@ -90,7 +90,7 @@ enum Action {
 struct Step {
     #[serde(flatten)]
     action: Action,
-    /// Claude's own warning that this step is hard to undo.
+    /// The model's own warning that this step is hard to undo.
     risk: Option<String>,
 }
 
@@ -228,7 +228,7 @@ impl Desktop {
     /// Runs a tool and returns an MCP tool result.
     pub fn call(&self, name: &str, args: Value) -> Value {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        // Claude may still ask for things until it hears about the stop.
+        // The provider may still ask for things until it hears about the stop.
         if self.ctl.halted() {
             return json!({"content": [text("The user stopped this.")], "isError": true});
         }
@@ -238,7 +238,7 @@ impl Desktop {
             "point" => serde_json::from_value(args).map_err(Into::into).and_then(|a| self.point(&mut seen, a)),
             _ => Err(anyhow!("Unknown tool {name}")),
         };
-        // Claude reads new messages together with this result.
+        // The model reads new messages together with this result.
         self.ctl.interrupted.store(false, SeqCst);
         match result {
             Ok(content) => json!({"content": content}),

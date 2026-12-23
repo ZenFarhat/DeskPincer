@@ -8,7 +8,7 @@ pub const NOTHING_YET: &str = "Nothing yet. What you ask for and what gets done 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
     You(String),
-    Claude(String),
+    Reply(String),
     /// Something the agent did, or a step that failed.
     Step(String),
     /// A stop, a problem, or an answer to a question.
@@ -36,7 +36,7 @@ impl History {
         self.add(match e {
             Event::Working(what) if !matches!(what.as_str(), "Thinking" | "Looking at the screen") => Entry::Step(what.clone()),
             Event::Reply(text) if text.is_empty() => Entry::NewConversation,
-            Event::Reply(text) => Entry::Claude(text.clone()),
+            Event::Reply(text) => Entry::Reply(text.clone()),
             Event::Failed(why) => Entry::Step(format!("That did not work: {}", crate::tree::clip(why, 160))),
             Event::Stopped(why) => Entry::Note(why.clone()),
             Event::Problem(text) => Entry::Note(text.clone()),

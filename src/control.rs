@@ -1,6 +1,7 @@
-//! State shared by the tools, the takeover watcher, the Claude process and the UI.
+//! State shared by the tools, the takeover watcher, the provider's process and the UI.
 
 use crate::geom::Rect;
+use crate::provider::Provider;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
@@ -12,10 +13,10 @@ pub struct Mark {
 }
 
 pub enum Event {
-    /// Claude is working; the text says on what.
+    /// The provider is working; the text says on what.
     Working(String),
     Reply(String),
-    /// A step did not work. Claude is told as well and usually finds another way.
+    /// A step did not work. The model is told as well and usually finds another way.
     Failed(String),
     Idle,
     Stopped(String),
@@ -28,6 +29,10 @@ pub enum Event {
     /// Let the agent's click pass through the panel, then stop doing so.
     PassThrough(bool),
     Account(String),
+    /// Every provider and whether it is installed, and the one in use.
+    Providers(Vec<(Provider, bool)>, Provider),
+    /// The provider's models as ID and title, and the one in use.
+    Models(Vec<(String, String)>, String),
 }
 
 pub struct Control {
@@ -40,7 +45,7 @@ pub struct Control {
     pub confirming: AtomicBool,
     /// The user is speaking: hold still until it is clear what they want.
     pub paused: AtomicBool,
-    /// The user sent a message that Claude has not seen, so steps planned before it may be wrong now.
+    /// The user sent a message that the model has not seen, so steps planned before it may be wrong now.
     pub interrupted: AtomicBool,
     /// Whether any touch of the mouse or keyboard stops the agent, see `Settings::takeover`.
     pub takeover: AtomicBool,

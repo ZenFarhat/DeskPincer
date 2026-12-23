@@ -5,6 +5,7 @@ use super::permissions::{self, Access};
 use crate::agent::Agent;
 use crate::control::{Control, Event, Mark};
 use crate::history::{Entry, History, NOTHING_YET};
+use crate::provider::{self, Provider};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
 use crate::update::{self, Opening, Rest};
@@ -27,7 +28,6 @@ const PAD: f64 = 16.0;
 const ROW: f64 = 50.0;
 const MAX_REPLY: f64 = 300.0;
 const MAX_HISTORY: f64 = 440.0;
-const MODELS: [(&str, &str); 3] = [("sonnet", "Sonnet (recommended)"), ("opus", "Opus (more careful, slower)"), ("haiku", "Haiku (fastest)")];
 
 thread_local! {
     static UI: OnceCell<Ui> = const { OnceCell::new() };
@@ -114,6 +114,10 @@ define_class!(
         /// Lists the microphones that are connected now, each time the Voice menu opens.
         #[unsafe(method(menuNeedsUpdate:))]
         fn list_inputs(&self, menu: &NSMenu) {
+            // The Provider menu shares this. What is found shows up while it is open.
+            if UI.with(|ui| ui.get().is_some_and(|ui| *ui.provider_menu == *menu)) {
+                return self.ivars().agent.look_for_providers();
+            }
             let mtm = self.mtm();
             while menu.numberOfItems() > voice::MODELS.len() as isize {
                 menu.removeItemAtIndex(menu.numberOfItems() - 1);
@@ -193,14 +197,16 @@ define_class!(
         }
         #[unsafe(method(pickModel:))]
         fn pick_model(&self, item: &NSMenuItem) {
-            let Some((id, _)) = MODELS.get(item.tag() as usize) else { return };
-            {
-                let mut s = self.ivars().settings.lock().unwrap();
-                s.model = id.to_string();
-                let _ = s.save();
+            let id = item.representedObject().and_then(|o| o.downcast::<NSString>().ok());
+            if let Some(id) = id {
+                self.ivars().agent.choose_model(&id.to_string());
             }
-            UI.with(|ui| if let Some(ui) = ui.get() { ui.tick_model(id) });
-            self.ivars().agent.reset();
+        }
+        #[unsafe(method(pickProvider:))]
+        fn pick_provider(&self, item: &NSMenuItem) {
+            if let Some(provider) = provider::ALL.get(item.tag() as usize) {
+                self.ivars().agent.choose_provider(*provider);
+            }
         }
         #[unsafe(method(allowAll:))]
         fn allow_all(&self, _: &AnyObject) {
@@ -220,7 +226,11 @@ define_class!(
                 let on = self.ivars().ctl.allow_all.load(SeqCst);
                 item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
             }
-            action != Some(sel!(allowAll:)) || UI.with(|ui| ui.get().is_some_and(trust::available))
+            if action == Some(sel!(pickProvider:)) {
+                UI.with(|ui| ui.get().is_some_and(|ui| ui.installed.borrow().contains(&(item.tag() as usize))))
+            } else {
+                action != Some(sel!(allowAll:)) || UI.with(|ui| ui.get().is_some_and(trust::available))
+            }
         }
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
@@ -264,7 +274,10 @@ pub struct Ui {
     ring: Retained<CAShapeLayer>,
     marks: Retained<CALayer>,
     account: Retained<NSMenuItem>,
-    models: Vec<Retained<NSMenuItem>>,
+    model_menu: Retained<NSMenu>,
+    provider_menu: Retained<NSMenu>,
+    /// Positions in `provider::ALL`. The others are greyed out.
+    installed: RefCell<Vec<usize>>,
     _status_item: Retained<NSStatusItem>,
     controller: Retained<Controller>,
     view: RefCell<View>,
@@ -538,23 +551,23 @@ impl Ui {
             unsafe { i.setTarget(Some(target)) };
             i
         };
-        let account = item("Connecting to Claude…", None, "");
+        let account = item("Connecting…", None, "");
         menu.addItem(&account);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item("Open DeskPincer", Some(sel!(open:)), ""));
         menu.addItem(&item("New Conversation", Some(sel!(newChat:)), ""));
+        let provider_item = item("Provider", None, "");
+        let provider_menu = NSMenu::new(mtm);
+        for (n, provider) in provider::ALL.iter().enumerate() {
+            let i = item(provider.name(), Some(sel!(pickProvider:)), "");
+            i.setTag(n as isize);
+            provider_menu.addItem(&i);
+        }
+        provider_menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+        provider_item.setSubmenu(Some(&provider_menu));
+        menu.addItem(&provider_item);
         let model_item = item("Model", None, "");
         let model_menu = NSMenu::new(mtm);
-        let models: Vec<_> = MODELS
-            .iter()
-            .enumerate()
-            .map(|(n, (_, title))| {
-                let i = item(title, Some(sel!(pickModel:)), "");
-                i.setTag(n as isize);
-                model_menu.addItem(&i);
-                i
-            })
-            .collect();
         model_item.setSubmenu(Some(&model_menu));
         menu.addItem(&model_item);
         let voice_item = item("Voice", None, "");
@@ -607,12 +620,12 @@ impl Ui {
 
         let ui = Ui {
             mtm, ctl: ctl.clone(), panel, body, scroll, reply, spinner, status, stop, question, allow, deny, line, input, mic, arrow, voices, overlay, border, ring, marks,
-            account, models, _status_item: status_item, controller,
+            account, model_menu, provider_menu, installed: RefCell::default(), _status_item: status_item, controller,
             talk: Talk::new(agent, ctl.clone(), settings.clone()),
             history: RefCell::default(), expanded: Cell::new(false), written: RefCell::default(),
             view: RefCell::new(View { reply: String::new(), status: None, question: None }),
         };
-        ui.tick_model(&settings.lock().unwrap().model);
+        ui.list_models(&[], "");
         ui.show_voice();
         ui.place();
         ui.layout();
@@ -634,9 +647,33 @@ impl Ui {
         NSApplication::sharedApplication(self.mtm).terminate(None);
     }
 
-    fn tick_model(&self, id: &str) {
-        for (item, (model, _)) in self.models.iter().zip(MODELS) {
-            item.setState(if model == id { NSControlStateValueOn } else { NSControlStateValueOff });
+    fn list_providers(&self, list: &[(Provider, bool)], current: Provider) {
+        let installed = |p: Provider| list.iter().any(|(q, there)| *q == p && *there);
+        *self.installed.borrow_mut() = (0..provider::ALL.len()).filter(|n| installed(provider::ALL[*n])).collect();
+        for (n, p) in provider::ALL.into_iter().enumerate() {
+            let Some(item) = self.provider_menu.itemWithTag(n as isize) else { continue };
+            let title = if installed(p) { p.name().to_string() } else { format!("{} (not installed)", p.name()) };
+            item.setTitle(&NSString::from_str(&title));
+            item.setState(if p == current { NSControlStateValueOn } else { NSControlStateValueOff });
+        }
+        self.provider_menu.update();
+    }
+
+    fn list_models(&self, list: &[(String, String)], current: &str) {
+        self.model_menu.removeAllItems();
+        let add = |title: &str, action: Option<Sel>| {
+            let i = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(self.mtm), &NSString::from_str(title), action, ns_string!("")) };
+            unsafe { i.setTarget(Some(&self.controller)) };
+            self.model_menu.addItem(&i);
+            i
+        };
+        if list.is_empty() {
+            add("Not known yet", None);
+        }
+        for (id, title) in list {
+            let i = add(title, Some(sel!(pickModel:)));
+            unsafe { i.setRepresentedObject(Some(&NSString::from_str(id))) };
+            i.setState(if id == current { NSControlStateValueOn } else { NSControlStateValueOff });
         }
     }
 
@@ -768,6 +805,8 @@ impl Ui {
             }
             Event::PassThrough(on) => return self.panel.setIgnoresMouseEvents(on),
             Event::Account(text) => return self.account.setTitle(&NSString::from_str(&text)),
+            Event::Providers(list, current) => return self.list_providers(&list, current),
+            Event::Models(list, current) => return self.list_models(&list, &current),
         }
         let working = view.status.is_some();
         drop(view);
@@ -792,7 +831,7 @@ impl Ui {
             if kept.is_empty() { vec![Entry::Note(NOTHING_YET.into())] } else { kept }
         } else {
             let reply = self.view.borrow().reply.clone();
-            if reply.is_empty() { vec![] } else { vec![Entry::Claude(reply)] }
+            if reply.is_empty() { vec![] } else { vec![Entry::Reply(reply)] }
         };
         let any = !entries.is_empty();
         // The faint colour is worked out for light or dark, so a change of that counts too.
@@ -805,7 +844,7 @@ impl Ui {
         for (n, e) in now.1.iter().enumerate() {
             let (text, size, color, side) = match e {
                 Entry::You(t) => (t.clone(), 14.0, faint(0.8), NSTextAlignment::Right),
-                Entry::Claude(t) => (t.clone(), 14.0, NSColor::labelColor(), NSTextAlignment::Left),
+                Entry::Reply(t) => (t.clone(), 14.0, NSColor::labelColor(), NSTextAlignment::Left),
                 Entry::Step(t) | Entry::Note(t) => (if now.0 { format!("•  {t}") } else { t.clone() }, 12.0, faint(0.65), NSTextAlignment::Left),
                 Entry::NewConversation => ("New conversation".into(), 12.0, faint(0.5), NSTextAlignment::Center),
             };

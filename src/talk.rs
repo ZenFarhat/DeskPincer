@@ -26,7 +26,7 @@ pub trait Panel {
     /// Hands the keyboard back to the app underneath.
     fn let_go(&self);
     fn field_is_empty(&self) -> bool;
-    /// Hands Claude a message, unless the system does not let us work yet.
+    /// Hands over a message, unless the system does not let us work yet.
     fn send(&self, text: String);
     /// The hint, the microphone button or the chosen model changed.
     fn show_voice(&self);

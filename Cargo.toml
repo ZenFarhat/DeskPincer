@@ -2,7 +2,7 @@
 name = "deskpincer"
 version = "0.3.0"
 edition = "2021"
-description = "Tell Claude what to do on your computer, and watch it happen."
+description = "Tell an AI what to do on your computer, and watch it happen."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

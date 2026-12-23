@@ -1,15 +1,18 @@
-//! Runs the user's own Claude Code as a child process and talks to it over stdin and stdout.
+//! Runs the user's own Claude Code, Codex or another provider as a child process and talks to it over
+//! stdin and stdout. What to say to which is in `wire.rs`.
 //!
-//! Signing in is entirely Claude Code's business. This app never sees a token.
+//! Signing in is entirely the provider's business. This app never sees a token.
 
 use crate::control::{Control, Event};
-use crate::process::{claude_command, find_claude, Leash, SIGN_IN};
+use crate::process::{agent_command, Leash};
+use crate::provider::{self, Provider};
 use crate::settings::Settings;
+use crate::wire::{self, Setup, Signal, Wire};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -58,10 +61,23 @@ fn prompt() -> String {
     }
 }
 
+#[cfg(not(test))]
+fn bridge() -> std::io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
+/// The test program cannot be the bridge.
+#[cfg(test)]
+fn bridge() -> std::io::Result<PathBuf> {
+    Ok(std::env::var_os("DESKPINCER_TEST_BRIDGE").unwrap_or_default().into())
+}
+
 struct Session {
     child: Child,
     leash: Leash,
     stdin: ChildStdin,
+    wire: Box<dyn Wire>,
+    provider: Provider,
     /// Tells a late message from a replaced process apart from the current one's.
     serial: u64,
 }
@@ -70,95 +86,106 @@ struct Session {
 struct State {
     session: Option<Session>,
     serial: u64,
-    /// The run that was interrupted, until Claude confirms that it stopped.
+    /// The run that was interrupted, until the provider confirms that it stopped.
     stopping: Option<u64>,
+    /// Rises with every reset, so that a slow start for an earlier choice does not count for the next.
+    resets: u64,
 }
 
 pub struct Agent {
     ctl: Arc<Control>,
     settings: Arc<Mutex<Settings>>,
     socket: PathBuf,
-    pub claude_pid: Arc<AtomicU32>,
+    /// The process we started. `mcp.rs` serves only its descendants.
+    pub pid: Arc<AtomicU32>,
     state: Mutex<State>,
-    /// Messages not handed to Claude yet, because it is still starting or stopping.
+    /// Messages not handed to the provider yet, because it is still starting or stopping.
     /// Locked only for a moment, unlike `state`. Lock `state` first when both are needed.
     waiting: Mutex<Vec<String>>,
 }
 
-fn command(claude: &PathBuf) -> Command {
-    let mut c = claude_command(claude);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        // Leftover API settings would bill an API account instead of using the subscription.
-        if k.starts_with("ANTHROPIC_") || k.starts_with("CLAUDE") {
-            c.env_remove(&key);
-        }
-    }
-    c
-}
-
 impl Agent {
     pub fn new(ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, socket: PathBuf) -> Arc<Self> {
-        Arc::new(Agent { ctl, settings, socket, claude_pid: Arc::new(AtomicU32::new(0)), state: Mutex::default(), waiting: Mutex::default() })
+        Arc::new(Agent { ctl, settings, socket, pid: Arc::new(AtomicU32::new(0)), state: Mutex::default(), waiting: Mutex::default() })
     }
 
-    /// Reports the signed-in plan, and starts Claude so that the first request is quick.
+    /// Looks for the installed providers and tells the menu. Returns the one to use, and where it is.
+    fn find(&self) -> (Provider, Option<PathBuf>) {
+        let settings = self.settings.lock().unwrap().clone();
+        let found = provider::scan(&settings);
+        let chosen = provider::choose(&settings, &found);
+        self.ctl.emit(Event::Providers(found.iter().map(|(p, path)| (*p, path.is_some())).collect(), chosen));
+        (chosen, found.into_iter().find(|(p, _)| *p == chosen).and_then(|(_, path)| path))
+    }
+
+    /// Brings the menu up to date, in case something was installed or removed.
+    pub fn look_for_providers(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || me.find());
+    }
+
+    /// Starts the provider so that the first request is quick, and reports whose account it uses.
     pub fn warm_up(self: &Arc<Self>) {
         let me = self.clone();
+        let resets = self.state.lock().unwrap().resets;
         std::thread::spawn(move || {
-            let found = find_claude(&me.settings.lock().unwrap().clone());
-            let claude = match found {
-                Ok(c) => c,
-                Err(e) => return me.ctl.emit(Event::Problem(e.to_string())),
+            let (provider, path) = me.find();
+            let late = || me.state.lock().unwrap().resets != resets;
+            let Some(path) = path else {
+                if !late() {
+                    me.ctl.emit(Event::Account(format!("{} is not installed", provider.name())));
+                    me.ctl.emit(Event::Problem(provider.missing()));
+                }
+                return;
             };
-            let status = command(&claude).args(["auth", "status"]).stdin(Stdio::null()).output();
-            let status: Value = status.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or(Value::Null);
-            if status["loggedIn"] == json!(false) {
-                return me.ctl.emit(Event::Problem(SIGN_IN.into()));
-            }
-            if let Some(plan) = status["subscriptionType"].as_str() {
-                me.ctl.emit(Event::Account(format!("Using your Claude {plan} plan")));
+            if provider == Provider::Claude {
+                // The others say this themselves once they run.
+                let status = agent_command(&path).args(["auth", "status"]).env_remove("ANTHROPIC_API_KEY").env_remove("ANTHROPIC_AUTH_TOKEN").stdin(Stdio::null()).output();
+                let status: Value = status.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or(Value::Null);
+                if late() {
+                    return;
+                }
+                if status["loggedIn"] == json!(false) {
+                    return me.ctl.emit(Event::Problem(provider.sign_in()));
+                }
+                me.ctl.emit(Event::Account(match status["subscriptionType"].as_str() {
+                    Some(plan) => format!("Using your Claude {plan} plan"),
+                    None => "Using Claude Code".into(),
+                }));
             }
             let mut state = me.state.lock().unwrap();
-            if state.session.is_none() {
-                let _ = me.start(&mut state, claude);
+            if state.session.is_none() && state.resets == resets {
+                if let Err(e) = me.start(&mut state, provider, path) {
+                    me.ctl.emit(Event::Problem(e.to_string()));
+                }
             }
         });
     }
 
-    fn start(self: &Arc<Self>, state: &mut State, claude: PathBuf) -> Result<()> {
+    fn start(self: &Arc<Self>, state: &mut State, provider: Provider, path: PathBuf) -> Result<()> {
         let settings = self.settings.lock().unwrap().clone();
-        let mcp = json!({"mcpServers": {"desk": {
-            "command": std::env::current_exe()?, "args": ["mcp-bridge", &self.socket]
-        }}});
-        let mut cmd = command(&claude);
-        cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
-            // No shell, no file access, none of the user's plugins or hooks: only our three tools.
-            .args(["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands"])
-            .args(["--allowedTools", "mcp__desk", "--permission-mode", "dontAsk", "--no-session-persistence"])
-            .args(["--model", &settings.model, "--effort", &settings.effort, "--system-prompt", &prompt()])
-            .arg("--mcp-config")
-            .arg(mcp.to_string())
-            // Load our tools up front; searching for them would cost an extra round trip.
-            .env("ENABLE_TOOL_SEARCH", "false")
-            // Tools wait while the user is asked something.
-            .env("MCP_TOOL_TIMEOUT", "600000")
-            .current_dir(Settings::folder()?)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().with_context(|| format!("Could not start {}", claude.display()))?;
+        let mut cmd = agent_command(&path);
+        let mut wire = wire::prepare(provider, &mut cmd, Setup {
+            bridge: bridge()?,
+            socket: self.socket.clone(),
+            folder: Settings::folder()?,
+            prompt: prompt(),
+            model: settings.model_for(provider),
+            effort: settings.effort,
+        })?;
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().with_context(|| format!("Could not start {}", path.display()))?;
         let leash = Leash::on(&child);
-        self.claude_pid.store(child.id(), SeqCst);
+        self.pid.store(child.id(), SeqCst);
         state.serial += 1;
         let serial = state.serial;
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
         let errors = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = stderr.read_to_string(&mut s);
-            s
+            let mut s = Vec::new();
+            let _ = stderr.read_to_end(&mut s);
+            String::from_utf8_lossy(&s).into_owned()
         });
         let me = self.clone();
         std::thread::spawn(move || {
@@ -169,8 +196,31 @@ impl Agent {
             }
             me.ended(serial, errors.join().unwrap_or_default());
         });
-        state.session = Some(Session { child, leash, stdin, serial });
-        Ok(())
+        let first = wire.open();
+        state.session = Some(Session { child, leash, stdin, wire, provider, serial });
+        self.act_on(state, first)
+    }
+
+    pub fn choose_provider(self: &Arc<Self>, provider: Provider) {
+        {
+            let mut s = self.settings.lock().unwrap();
+            s.provider = Some(provider.id().into());
+            let _ = s.save();
+        }
+        self.ctl.emit(Event::Account(format!("Connecting to {}…", provider.name())));
+        self.ctl.emit(Event::Models(vec![], String::new()));
+        self.reset();
+    }
+
+    pub fn choose_model(self: &Arc<Self>, model: &str) {
+        let running = self.state.lock().unwrap().session.as_ref().map(|s| s.provider);
+        let Some(provider) = running else { return };
+        {
+            let mut s = self.settings.lock().unwrap();
+            s.set_model(provider, model);
+            let _ = s.save();
+        }
+        self.reset();
     }
 
     pub fn send(self: &Arc<Self>, text: String) {
@@ -192,7 +242,7 @@ impl Agent {
         });
     }
 
-    /// Hands Claude everything the user wrote, in order, starting it if needed.
+    /// Hands over everything the user wrote, in order, starting the provider if needed.
     fn deliver(self: &Arc<Self>, state: &mut State) {
         if let Err(e) = self.try_deliver(state) {
             self.waiting.lock().unwrap().clear();
@@ -206,8 +256,8 @@ impl Agent {
             return Ok(());
         }
         if state.session.is_none() {
-            let claude = find_claude(&self.settings.lock().unwrap().clone())?;
-            self.start(state, claude)?;
+            let (provider, path) = self.find();
+            self.start(state, provider, path.with_context(|| provider.missing())?)?;
         }
         let texts = {
             // Under this lock a stop comes either before, and leaves nothing to send, or after, and finds us busy.
@@ -220,15 +270,16 @@ impl Agent {
             }
             std::mem::take(&mut *waiting)
         };
-        let stdin = &mut state.session.as_mut().unwrap().stdin;
         for text in texts {
-            let message = json!({"type": "user", "message": {"role": "user", "content": text}});
-            writeln!(stdin, "{message}").context("Claude Code stopped. Please try again.")?;
+            // It is gone if the provider turned out to be unusable just now, and then the user knows.
+            let Some(session) = state.session.as_mut() else { break };
+            let signals = session.wire.prompt(text);
+            self.act_on(state, signals)?;
         }
         Ok(())
     }
 
-    /// Stops the current work. Actions end immediately, before Claude even hears about it.
+    /// Stops the current work. Actions end immediately, before the provider even hears about it.
     pub fn stop(self: &Arc<Self>, why: &str) {
         let run = {
             let mut waiting = self.waiting.lock().unwrap();
@@ -248,20 +299,20 @@ impl Agent {
             let serial = {
                 let mut state = me.state.lock().unwrap();
                 let Some(session) = state.session.as_mut() else {
-                    // Claude ended by itself just now, so nobody will confirm.
+                    // It ended by itself just now, so nobody will confirm.
                     me.resume(&mut state);
                     return;
                 };
-                let interrupt = json!({"type": "control_request", "request_id": format!("stop-{run}"), "request": {"subtype": "interrupt"}});
-                let _ = writeln!(session.stdin, "{interrupt}");
                 let serial = session.serial;
+                let signals = session.wire.interrupt(run);
                 state.stopping = Some(run);
+                let _ = me.act_on(&mut state, signals);
                 serial
             };
             std::thread::sleep(Duration::from_secs(5));
             let mut state = me.state.lock().unwrap();
             if state.stopping == Some(run) {
-                // Claude never confirmed. End the process; `ended` tidies up.
+                // It never confirmed. End the process; `ended` tidies up.
                 if let Some(s) = state.session.as_mut().filter(|s| s.serial == serial) {
                     s.leash.end(&mut s.child);
                 }
@@ -269,7 +320,7 @@ impl Agent {
         });
     }
 
-    /// Forgets the conversation. Also how a new model choice takes effect.
+    /// Forgets the conversation. Also how another provider or model takes effect.
     pub fn reset(self: &Arc<Self>) {
         self.waiting.lock().unwrap().clear();
         if self.ctl.busy.swap(false, SeqCst) {
@@ -282,6 +333,7 @@ impl Agent {
                 let _ = s.child.wait();
             }
             state.stopping = None;
+            state.resets += 1;
         }
         self.ctl.release();
         self.ctl.emit(Event::Reply(String::new()));
@@ -302,32 +354,54 @@ impl Agent {
         if state.session.as_ref().map(|s| s.serial) != Some(serial) {
             return;
         }
-        match m["type"].as_str() {
-            Some("assistant") if state.stopping.is_none() => {
-                // A message sent mid-task can start a second turn right after the first one ended.
-                self.ctl.busy.store(true, SeqCst);
-                for block in m["message"]["content"].as_array().into_iter().flatten() {
-                    if let Some(t) = block["text"].as_str().filter(|t| !t.trim().is_empty()) {
-                        self.ctl.emit(Event::Reply(t.trim().into()));
-                    }
-                }
-            }
-            Some("result") => {
-                if state.stopping.is_some() {
-                    self.resume(&mut state);
-                    return;
-                }
-                self.ctl.busy.store(false, SeqCst);
-                self.ctl.acted.store(false, SeqCst);
-                if m["is_error"] == json!(true) {
-                    let why = m["result"].as_str().or(m["errors"][0].as_str()).unwrap_or("Claude could not finish this.");
-                    self.ctl.emit(Event::Problem(why.into()));
-                } else {
-                    self.ctl.emit(Event::Idle);
-                }
-            }
-            _ => {}
+        let signals = state.session.as_mut().unwrap().wire.receive(m);
+        if let Err(e) = self.act_on(&mut state, signals) {
+            eprintln!("deskpincer: {e:#}");
         }
+    }
+
+    /// Does what the wire asks for. Fails only if the provider no longer listens.
+    fn act_on(self: &Arc<Self>, state: &mut State, signals: Vec<Signal>) -> Result<()> {
+        for signal in signals {
+            let quiet = state.stopping.is_some();
+            match signal {
+                Signal::Send(m) => {
+                    let Some(s) = state.session.as_mut() else { return Ok(()) };
+                    writeln!(s.stdin, "{m}").with_context(|| format!("{} stopped. Please try again.", s.provider.name()))?;
+                }
+                // A message sent mid-task can start a second turn right after the first one ended.
+                Signal::Active if !quiet => self.ctl.busy.store(true, SeqCst),
+                Signal::Say(text) if !quiet => {
+                    self.ctl.busy.store(true, SeqCst);
+                    self.ctl.emit(Event::Reply(text));
+                }
+                Signal::Active | Signal::Say(_) => {}
+                Signal::Done(_) if quiet => self.resume(state),
+                Signal::Done(why) => {
+                    self.ctl.busy.store(false, SeqCst);
+                    self.ctl.acted.store(false, SeqCst);
+                    self.ctl.emit(why.map_or(Event::Idle, Event::Problem));
+                }
+                Signal::Account(text) => self.ctl.emit(Event::Account(text)),
+                Signal::Models(list, current) => self.ctl.emit(Event::Models(list, current)),
+                Signal::Note(text) => eprintln!("deskpincer: {text}"),
+                Signal::Fatal(why) => {
+                    if self.ctl.busy.swap(false, SeqCst) {
+                        self.ctl.halt();
+                    }
+                    if let Some(mut s) = state.session.take() {
+                        s.leash.end(&mut s.child);
+                        let _ = s.child.wait();
+                    }
+                    state.stopping = None;
+                    self.waiting.lock().unwrap().clear();
+                    self.ctl.release();
+                    self.ctl.emit(Event::Problem(why));
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The stop is complete: allow actions again and send what the user wrote meanwhile.
@@ -342,6 +416,7 @@ impl Agent {
         if state.session.as_ref().map(|s| s.serial) != Some(serial) {
             return;
         }
+        let name = state.session.as_ref().map_or("The provider", |s| s.provider.name());
         if let Some(mut s) = state.session.take() {
             let _ = s.child.wait();
         }
@@ -349,7 +424,7 @@ impl Agent {
             self.resume(&mut state);
         } else if self.ctl.busy.swap(false, SeqCst) {
             let detail = errors.trim().lines().last().unwrap_or("no details given").to_string();
-            self.ctl.emit(Event::Problem(format!("Claude Code stopped unexpectedly: {detail}")));
+            self.ctl.emit(Event::Problem(format!("{name} stopped unexpectedly: {detail}")));
         }
     }
 }
@@ -386,7 +461,7 @@ done
         let log = || std::fs::read_to_string(dir.join("claude.log")).unwrap_or_default();
 
         let ctl = Arc::new(Control::new(|_| {}));
-        let settings = Settings { claude_path: Some(fake.clone()), ..Default::default() };
+        let settings = Settings { claude_path: Some(fake.clone()), provider: Some("claude".into()), ..Default::default() };
         let agent = Agent::new(ctl.clone(), Arc::new(Mutex::new(settings)), dir.join("sock"));
         let stopping = || agent.state.lock().unwrap().stopping.is_some();
 
@@ -410,7 +485,7 @@ done
         until("the second stop", || !stopping());
         assert!(!ctl.busy.load(SeqCst) && !ctl.halted());
 
-        // Stopping just as Claude ends by itself must not leave us waiting forever.
+        // Stopping just as the provider ends by itself must not leave us waiting forever.
         ctl.busy.store(true, SeqCst);
         let mut session = agent.state.lock().unwrap().session.take().unwrap();
         session.leash.end(&mut session.child);
@@ -423,5 +498,90 @@ done
 
         agent.shut_down();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Drives a real provider. DESKPINCER_TEST_PROVIDER is its ID, and DESKPINCER_TEST_BRIDGE an MCP server
+    /// with our three tools, where `look` mentions the secret word PELICAN.
+    #[test]
+    #[ignore = "needs a provider that is installed and signed in"]
+    fn a_real_provider_works_and_stops() {
+        let provider = Provider::from_id(&std::env::var("DESKPINCER_TEST_PROVIDER").unwrap()).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = events.clone();
+        let ctl = Arc::new(Control::new(move |e| {
+            let line = match e {
+                Event::Reply(t) => format!("reply {t}"),
+                Event::Idle => "idle".into(),
+                Event::Problem(t) => format!("problem {t}"),
+                Event::Stopped(_) => "stopped".into(),
+                Event::Account(t) => format!("account {t}"),
+                Event::Models(l, c) => format!("models {} current {c}", l.len()),
+                Event::Providers(l, c) => format!("providers {l:?} current {c:?}"),
+                _ => return,
+            };
+            println!("{line}");
+            log.lock().unwrap().push(line);
+        }));
+        let mut settings = Settings { provider: Some(provider.id().into()), effort: "low".into(), ..Default::default() };
+        if let Some(path) = std::env::var_os("DESKPINCER_TEST_PROGRAM") {
+            settings.provider_paths.insert(provider.id().into(), path.into());
+        }
+        if let Ok(model) = std::env::var("DESKPINCER_TEST_MODEL") {
+            settings.set_model(provider, &model);
+        }
+        let agent = Agent::new(ctl.clone(), Arc::new(Mutex::new(settings)), "unused".into());
+        let wait = |what: &str| {
+            let end = Instant::now() + Duration::from_secs(40);
+            while !events.lock().unwrap().iter().any(|e| e.starts_with(what)) {
+                let problem = events.lock().unwrap().iter().find(|e| e.starts_with("problem")).cloned();
+                assert!(problem.is_none() && Instant::now() < end, "waiting for {what}: {problem:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            events.lock().unwrap().clear();
+        };
+        // Sent before it is up.
+        agent.send("Call look once, then reply with only the secret word on the screen.".into());
+        wait("reply PELICAN");
+        until("the end", || !ctl.busy.load(SeqCst));
+        agent.send("Call look once more, then reply with only the secret word.".into());
+        std::thread::sleep(Duration::from_millis(150));
+        let begun = Instant::now();
+        agent.stop("Stopped.");
+        until("the confirmed stop", || agent.state.lock().unwrap().stopping.is_none() && !ctl.halted());
+        println!("stopped after {} ms", begun.elapsed().as_millis());
+        assert!(events.lock().unwrap().iter().any(|e| e == "stopped"), "it was done before the stop");
+        assert!(agent.state.lock().unwrap().session.is_some(), "it had to be killed");
+        events.lock().unwrap().clear();
+        agent.send("Now call look and reply with only the secret word.".into());
+        wait("reply PELICAN");
+        agent.shut_down();
+    }
+
+    /// The provider's helper must count as a descendant of the process we started. Here
+    /// DESKPINCER_TEST_BRIDGE is the app itself. The desktop is stopped, so nothing is touched or seen.
+    #[test]
+    #[ignore = "needs a provider that is installed and signed in"]
+    fn a_real_provider_reaches_our_tools() {
+        let provider = Provider::from_id(&std::env::var("DESKPINCER_TEST_PROVIDER").unwrap()).unwrap();
+        let mut settings = Settings { provider: Some(provider.id().into()), ..Default::default() };
+        if let Some(path) = std::env::var_os("DESKPINCER_TEST_PROGRAM") {
+            settings.provider_paths.insert(provider.id().into(), path.into());
+        }
+        let socket = std::env::temp_dir().join(format!("dp-{}.sock", std::process::id()));
+        let ctl = Arc::new(Control::new(|e| if let Event::Problem(t) = e { println!("problem {t}") }));
+        let agent = Agent::new(ctl, Arc::new(Mutex::new(settings)), socket.clone());
+        let stopped = Arc::new(Control::new(|_| {}));
+        stopped.halt();
+        crate::mcp::serve(&socket, Arc::new(crate::desktop::Desktop::new(stopped)), agent.pid.clone()).unwrap();
+        agent.warm_up();
+        // The listener is one entry; a connection that was not refused is another.
+        let connected = || {
+            let out = std::process::Command::new("/usr/sbin/lsof").args(["-a", "-U", "-p", &std::process::id().to_string()]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(socket.to_str().unwrap())).count() > 1
+        };
+        until("a connection", connected);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(connected(), "it was refused");
+        agent.shut_down();
     }
 }

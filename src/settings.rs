@@ -1,12 +1,20 @@
+use crate::provider::Provider;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Who does the thinking, see `provider.rs`. None uses the first one that is installed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// A Claude Code model alias: sonnet, opus or haiku.
     pub model: String,
+    /// The models chosen for the other providers. One that is not here uses its own default.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, String>,
     pub effort: String,
     pub hotkey: String,
     /// Whether moving the mouse, clicking or typing stops the agent. Esc always does.
@@ -28,12 +36,17 @@ pub struct Settings {
     /// Set only if DeskPincer cannot find Claude Code by itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_path: Option<PathBuf>,
+    /// The same for the other providers.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_paths: BTreeMap<String, PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            provider: None,
             model: "sonnet".into(),
+            models: BTreeMap::new(),
             effort: "medium".into(),
             hotkey: "ctrl+alt+Space".into(),
             takeover: false,
@@ -44,12 +57,31 @@ impl Default for Settings {
             voice_language: "auto".into(),
             whisper_path: None,
             claude_path: None,
+            provider_paths: BTreeMap::new(),
         }
     }
 }
 
 impl Settings {
-    /// Also Claude Code's working folder, so it starts somewhere with none of the user's files.
+    pub fn model_for(&self, provider: Provider) -> Option<String> {
+        if provider == Provider::Claude { Some(self.model.clone()) } else { self.models.get(provider.id()).cloned() }
+    }
+
+    pub fn set_model(&mut self, provider: Provider, model: &str) {
+        if provider == Provider::Claude {
+            self.model = model.into();
+        } else {
+            self.models.insert(provider.id().into(), model.into());
+        }
+    }
+
+    /// Where the user says the provider's program is.
+    pub fn program(&self, provider: Provider) -> Option<PathBuf> {
+        let path = if provider == Provider::Claude { self.claude_path.as_ref() } else { self.provider_paths.get(provider.id()) };
+        path.map(|p| crate::process::behind(p))
+    }
+
+    /// Also the provider's working folder, so it starts somewhere with none of the user's files.
     pub fn folder() -> Result<PathBuf> {
         let dir = crate::process::settings_folder()?;
         // The app's earlier name. Settings and voice models move along.

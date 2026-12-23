@@ -1,4 +1,4 @@
-//! Finding and starting Claude Code, and knowing who is on the other end of the socket.
+//! Finding and starting the providers, and knowing who is on the other end of the socket.
 
 use crate::settings::Settings;
 use crate::voice::{self, Download};
@@ -15,54 +15,64 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION};
 
-pub const SIGN_IN: &str = "Claude Code is not signed in. Run “claude” in a terminal, sign in, then try again.";
-
 pub fn settings_folder() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var("APPDATA")?).join("DeskPincer"))
 }
 
-/// npm installs `claude.cmd`, which cannot take a prompt with line breaks. Use what it starts.
-fn behind_shim(folder: &Path) -> Option<PathBuf> {
-    let package = folder.join("node_modules/@anthropic-ai/claude-code");
-    [package.join("bin/claude.exe"), package.join("cli.js")].into_iter().find(|p| p.is_file())
+/// npm installs a `.cmd` file, which cannot take a prompt with line breaks. Use what it starts.
+fn behind_shim(folder: &Path, name: &str) -> Option<PathBuf> {
+    let package = folder.join("node_modules").join(match name {
+        "claude" => "@anthropic-ai/claude-code",
+        "codex" => "@openai/codex",
+        "gemini" => "@google/gemini-cli",
+        "copilot" => "@github/copilot",
+        "opencode" => "opencode-ai",
+        _ => return None,
+    });
+    let about: serde_json::Value = serde_json::from_slice(&std::fs::read(package.join("package.json")).ok()?).ok()?;
+    let start = about["bin"][name].as_str().or(about["bin"].as_str())?;
+    Some(package.join(start)).filter(|p| p.is_file())
 }
 
-fn in_folder(folder: &Path) -> Option<PathBuf> {
-    let exe = folder.join("claude.exe");
+fn in_folder(folder: &Path, name: &str) -> Option<PathBuf> {
+    let exe = folder.join(format!("{name}.exe"));
     if exe.is_file() {
         return Some(exe);
     }
-    folder.join("claude.cmd").is_file().then(|| behind_shim(folder)).flatten()
+    folder.join(format!("{name}.cmd")).is_file().then(|| behind_shim(folder, name)).flatten()
 }
 
-pub fn find_claude(settings: &Settings) -> Result<PathBuf> {
-    if let Some(p) = &settings.claude_path {
-        let shim = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("ps1"));
-        return Ok(p.parent().filter(|_| shim).and_then(behind_shim).unwrap_or_else(|| p.clone()));
-    }
+pub fn find_programs(names: &[&str]) -> Vec<Option<PathBuf>> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let home = |var: &str, rest: &str| std::env::var_os(var).map(|h| PathBuf::from(h).join(rest));
-    std::env::split_paths(&path)
+    let folders: Vec<_> = std::env::split_paths(&path)
         // An empty or relative entry would mean whatever folder we happen to be in.
         .filter(|p| p.is_absolute())
         .chain(home("USERPROFILE", ".local\\bin"))
         .chain(home("APPDATA", "npm"))
-        .find_map(|p| in_folder(&p))
-        .ok_or_else(|| anyhow!("Claude Code is not installed. Get it from claude.com/claude-code, then sign in by running “claude” in a terminal."))
+        .collect();
+    names.iter().map(|name| folders.iter().find_map(|f| in_folder(f, name))).collect()
 }
 
-pub fn claude_command(claude: &PathBuf) -> Command {
-    let script = claude.extension().is_some_and(|e| e.eq_ignore_ascii_case("js"));
-    let mut c = Command::new(if script { Path::new("node") } else { claude.as_path() });
+/// The program to start for a path from the settings.
+pub fn behind(path: &Path) -> PathBuf {
+    let shim = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("ps1"));
+    let name = path.file_stem().and_then(|n| n.to_str()).filter(|_| shim);
+    name.zip(path.parent()).and_then(|(name, folder)| behind_shim(folder, name)).unwrap_or_else(|| path.into())
+}
+
+pub fn agent_command(program: &Path) -> Command {
+    let script = program.extension().is_some_and(|e| ["js", "mjs", "cjs"].iter().any(|s| e.eq_ignore_ascii_case(s)));
+    let mut c = Command::new(if script { Path::new("node") } else { program });
     if script {
-        c.arg(claude);
+        c.arg(program);
     }
     c.creation_flags(CREATE_NO_WINDOW.0);
     c
 }
 
 /// Holds a process and everything it starts. Windows does not end children along with their
-/// parent, so without this a stopped Claude could leave helpers behind.
+/// parent, so without this a stopped provider could leave helpers behind.
 pub struct Leash(Option<HANDLE>);
 unsafe impl Send for Leash {}
 

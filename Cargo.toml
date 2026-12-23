@@ -29,11 +29,13 @@ objc2-core-graphics = "0.3"
 objc2-quartz-core = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-avf-audio = "0.3"
+objc2-core-audio = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 uds_windows = "1.2"
 windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
@@ -62,6 +64,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

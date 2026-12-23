@@ -16,6 +16,9 @@ pub struct Settings {
     /// The chosen speech model, see `voice.rs`. None until the user picks one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_model: Option<String>,
+    /// The microphone to use, by the system's ID for it. None follows the system's choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_input: Option<String>,
     pub voice_hotkey: String,
     /// Such as "en" or "de"; "auto" works it out from the recording.
     pub voice_language: String,
@@ -36,6 +39,7 @@ impl Default for Settings {
             takeover: false,
             auto_update: true,
             voice_model: None,
+            voice_input: None,
             voice_hotkey: "ctrl+alt+KeyV".into(),
             voice_language: "auto".into(),
             whisper_path: None,

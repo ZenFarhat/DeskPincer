@@ -115,7 +115,7 @@ An amber edge around the screen means it has the mouse. You share one pointer, s
    | Whisper Large       | 1.1 GB   | Most accurate, slow                                               |
    | Whisper Small       | 190 MB   | Fastest, but more likely to mishear names. Recommended on Windows |
 
-3. Click the microphone and just talk.
+3. Click the microphone and just talk. It uses the system's default microphone unless you choose another one under **Voice**.
 
 Your words appear as you speak if the computer is quick enough, and a pause of a little over a second sends them. While DeskPincer works, it holds still as soon as you start to speak.
 
@@ -153,6 +153,7 @@ The file appears once you choose a model in the menu; you can also create it you
 | `auto_update`    | `true`             | `false` stops DeskPincer from [updating itself](#updates)                         |
 | `claude_path`    |                    | Where Claude Code is, if DeskPincer cannot find it                                |
 | `voice_model`    |                    | `"turbo"`, `"large"` or `"small"`. Choose it in the menu, which also downloads it |
+| `voice_input`    |                    | The ID of the microphone to use. Choose it in the menu                            |
 | `voice_hotkey`   | `"ctrl+alt+KeyV"`  | Turns the microphone on or off                                                    |
 | `whisper_path`   |                    | Another `whisper-server` to use for voice                                         |
 | `voice_language` | `"auto"`           | A code such as `"en"`, if it guesses your language wrong. Also a little faster    |

@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
+use windows::core::HSTRING;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, STGM_READ};
 
 pub const NOT_ALLOWED: &str =
     "DeskPincer may not use the microphone. In Settings › Privacy & security › Microphone, turn on access for desktop apps.";
@@ -24,6 +26,29 @@ pub fn request_access(then: impl Fn() + 'static) {
     then()
 }
 
+/// A microphone to choose from.
+pub struct Input {
+    pub id: String,
+    pub name: String,
+}
+
+/// The microphones that are connected now.
+pub fn inputs() -> Vec<Input> {
+    unsafe fn list() -> windows::core::Result<Vec<Input>> {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let found = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        Ok((0..found.GetCount()?).filter_map(|n| describe(&found.Item(n).ok()?).ok()).collect())
+    }
+    unsafe fn describe(device: &IMMDevice) -> windows::core::Result<Input> {
+        let name = device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
+        let raw = device.GetId()?;
+        let id = String::from_utf16_lossy(raw.as_wide());
+        CoTaskMemFree(Some(raw.0 as *const _));
+        Ok(Input { id, name })
+    }
+    unsafe { list() }.unwrap_or_default()
+}
+
 /// The microphone while it is in use.
 pub struct Microphone {
     on: Arc<AtomicBool>,
@@ -32,13 +57,15 @@ pub struct Microphone {
 }
 
 impl Microphone {
-    pub fn open() -> Result<Self> {
+    /// Uses the microphone with this ID or, without one or while it is unplugged, the system's choice.
+    pub fn open(input: Option<&str>) -> Result<Self> {
+        let input = input.map(HSTRING::from);
         let on = Arc::new(AtomicBool::new(true));
         let (tx, sound) = channel();
         let (opened, result) = channel();
         let still = on.clone();
         std::thread::spawn(move || {
-            let stream = match unsafe { start() } {
+            let stream = match unsafe { start(input.as_ref()) } {
                 Ok(s) => s,
                 Err(e) => return opened.send(Err(e)).unwrap_or(()),
             };
@@ -62,9 +89,16 @@ impl Drop for Microphone {
     }
 }
 
-unsafe fn start() -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
+unsafe fn start(input: Option<&HSTRING>) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-    let client: IAudioClient = devices.GetDefaultAudioEndpoint(eCapture, eConsole)?.Activate(CLSCTX_ALL, None)?;
+    if let Some(Ok(stream)) = input.map(|id| stream(&devices.GetDevice(id)?)) {
+        return Ok(stream);
+    }
+    stream(&devices.GetDefaultAudioEndpoint(eCapture, eConsole)?)
+}
+
+unsafe fn stream(device: &IMMDevice) -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
         nChannels: 1,
@@ -101,4 +135,26 @@ unsafe fn record((_, capture): &(IAudioClient, IAudioCaptureClient), on: &Atomic
         std::thread::sleep(Duration::from_millis(30));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs a microphone: cargo test -- --ignored microphones
+    #[test]
+    #[ignore]
+    fn microphones_can_be_chosen() {
+        crate::platform::prepare();
+        let inputs = inputs();
+        assert!(!inputs.is_empty());
+        for input in &inputs {
+            println!("{} {}", input.name, input.id);
+            assert!(!input.name.is_empty());
+            assert!(unsafe { start(Some(&HSTRING::from(&input.id))) }.is_ok());
+        }
+        // One that is gone gives way to the default.
+        let mic = Microphone::open(Some("gone")).unwrap();
+        assert!(mic.sound.recv_timeout(Duration::from_secs(3)).is_ok());
+    }
 }

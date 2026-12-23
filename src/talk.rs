@@ -136,6 +136,21 @@ fn ready(ui: &Ui, model: &Model) {
     });
 }
 
+/// Uses this microphone from now on, or the system's choice.
+pub fn pick_input(ui: &Ui, id: Option<String>) {
+    {
+        let mut s = ui.talk().settings.lock().unwrap();
+        s.voice_input = id;
+        let _ = s.save();
+    }
+    // If it is listening, go on with the new one.
+    if stop(ui) {
+        if let Err(e) = start(ui) {
+            ui.say(e.to_string());
+        }
+    }
+}
+
 /// The microphone button and its shortcut: turns listening on or off.
 pub fn press(ui: &Ui) {
     ui.appear();
@@ -177,7 +192,7 @@ fn start(ui: &Ui) -> Result<()> {
     talk.count.set(id);
     let names = || format!("DeskPincer, Claude, {}.", apps::front().map(|a| a.name).unwrap_or_default());
     let ctl = talk.ctl.clone();
-    let listener = Listener::start(engine, model, settings.voice_language, names, move |what| {
+    let listener = Listener::start(engine, model, settings.voice_language, settings.voice_input, names, move |what| {
         // Before the panel hears of it, so that the mouse holds still at once.
         if matches!(what, Heard::Started) {
             ctl.paused.store(true, SeqCst);

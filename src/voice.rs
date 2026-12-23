@@ -242,7 +242,10 @@ impl Whisper {
         let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
         let port_text = port.to_string();
         let args = ["--host", "127.0.0.1", "--port", &port_text, "--language", language, "--suppress-nst", "--no-timestamps", "--model"];
-        let mut server = Helper::start(engine, args.iter().map(|a| a.as_ref()).chain([model.as_os_str()])).context("The speech engine could not be started")?;
+        // It would use four threads. On the processor, one for each real core is much quicker; more than that is not.
+        let cores = std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).max(4)).to_string();
+        let threads: &[&str] = if cfg!(windows) { &["--threads", &cores] } else { &[] };
+        let mut server = Helper::start(engine, threads.iter().chain(&args).map(|a| a.as_ref()).chain([model.as_os_str()])).context("The speech engine could not be started")?;
         let end = Instant::now() + Duration::from_secs(30);
         while TcpStream::connect(("127.0.0.1", port)).is_err() {
             if Instant::now() > end || !server.running() {
@@ -337,11 +340,11 @@ pub struct Listener(Arc<AtomicBool>);
 
 impl Listener {
     /// `tell` runs on the listener's own thread.
-    pub fn start(engine: PathBuf, model: &'static Model, language: String, hint: impl Fn() -> String + Send + 'static, tell: impl Fn(Heard) + Send + 'static) -> Self {
+    pub fn start(engine: PathBuf, model: &'static Model, language: String, input: Option<String>, hint: impl Fn() -> String + Send + 'static, tell: impl Fn(Heard) + Send + 'static) -> Self {
         let on = Arc::new(AtomicBool::new(true));
         let still = on.clone();
         std::thread::spawn(move || {
-            if let Err(e) = listen(&still, &engine, model, &language, hint, &tell) {
+            if let Err(e) = listen(&still, &engine, model, &language, input.as_deref(), hint, &tell) {
                 tell(Heard::Ended(e.to_string()));
             }
         });
@@ -355,8 +358,8 @@ impl Drop for Listener {
     }
 }
 
-fn listen(on: &AtomicBool, engine: &Path, model: &Model, language: &str, hint: impl Fn() -> String, tell: &impl Fn(Heard)) -> Result<()> {
-    let mut mic = Microphone::open()?;
+fn listen(on: &AtomicBool, engine: &Path, model: &Model, language: &str, input: Option<&str>, hint: impl Fn() -> String, tell: &impl Fn(Heard)) -> Result<()> {
+    let mut mic = Microphone::open(input)?;
     let mut ear = Ear::new(mic.rate);
     // What is said while the model loads waits in the channel.
     let whisper = Whisper::start(engine, &model.path()?, language)?;
@@ -376,7 +379,7 @@ fn listen(on: &AtomicBool, engine: &Path, model: &Model, language: &str, hint: i
                 }
                 // Plugging in headphones ends the stream. Start over with whatever is there now.
                 if last_sound.elapsed() > Duration::from_secs(2) {
-                    mic = Microphone::open()?;
+                    mic = Microphone::open(input)?;
                     if ear.speaking {
                         tell(Heard::Said(None));
                     }

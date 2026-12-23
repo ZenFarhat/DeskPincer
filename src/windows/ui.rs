@@ -11,7 +11,7 @@ use crate::history::{Entry, History, NOTHING_YET};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
 use crate::update::{Opening, Rest};
-use crate::voice;
+use crate::{mic, voice};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
@@ -52,6 +52,8 @@ const NEW_CHAT: usize = 2;
 const QUIT: usize = 3;
 const MODEL: usize = 10;
 const VOICE: usize = 20;
+/// The system's choice of microphone. The connected ones follow.
+const INPUT: usize = 100;
 
 thread_local! {
     static UI: OnceCell<Ui> = const { OnceCell::new() };
@@ -512,6 +514,7 @@ impl Ui {
     }
 
     fn menu(&self) {
+        let inputs = mic::inputs();
         let picked = unsafe {
             let (Ok(menu), Ok(models), Ok(voices)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else { return };
             let add = |m: HMENU, flags, id, title: &str| {
@@ -524,6 +527,17 @@ impl Ui {
             let chosen = self.talk.chosen();
             for (n, model) in voice::MODELS.iter().enumerate() {
                 add(voices, if chosen.as_deref() == Some(model.id) { MF_STRING | MF_CHECKED } else { MF_STRING }, VOICE + n, &model.title());
+            }
+            // One that is unplugged is not listed; until it is back, the default is used.
+            let input = self.settings.lock().unwrap().voice_input.clone();
+            let input = inputs.iter().position(|i| Some(&i.id) == input.as_ref());
+            let mark = |on| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+            add(voices, MF_SEPARATOR, 0, "");
+            add(voices, MF_STRING | MF_GRAYED, 0, "Microphone");
+            add(voices, mark(input.is_none()), INPUT, "Windows default");
+            for (n, i) in inputs.iter().enumerate() {
+                // A single & would underline the next letter.
+                add(voices, mark(input == Some(n)), INPUT + 1 + n, &i.name.replace('&', "&&"));
             }
             add(menu, MF_STRING | MF_GRAYED, 0, &self.account.borrow());
             add(menu, MF_SEPARATOR, 0, "");
@@ -559,6 +573,10 @@ impl Ui {
             n if (VOICE..VOICE + voice::MODELS.len()).contains(&n) => {
                 self.let_go();
                 talk::pick(self, &voice::MODELS[n - VOICE]);
+            }
+            n if (INPUT..=INPUT + inputs.len()).contains(&n) => {
+                self.let_go();
+                talk::pick_input(self, n.checked_sub(INPUT + 1).map(|n| inputs[n].id.clone()));
             }
             _ => self.let_go(),
         }

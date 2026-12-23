@@ -8,7 +8,7 @@ use crate::history::{Entry, History, NOTHING_YET};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
 use crate::update::{Opening, Rest};
-use crate::{ax, capture, voice};
+use crate::{ax, capture, mic, voice};
 use core_graphics::geometry::CGRect;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -110,6 +110,39 @@ define_class!(
 
     unsafe impl NSTextFieldDelegate for Controller {}
 
+    unsafe impl NSMenuDelegate for Controller {
+        /// Lists the microphones that are connected now, each time the Voice menu opens.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn list_inputs(&self, menu: &NSMenu) {
+            let mtm = self.mtm();
+            while menu.numberOfItems() > voice::MODELS.len() as isize {
+                menu.removeItemAtIndex(menu.numberOfItems() - 1);
+            }
+            let add = |title: &str, action: Option<Sel>| {
+                let i = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(title), action, ns_string!("")) };
+                unsafe { i.setTarget(Some(self)) };
+                menu.addItem(&i);
+                i
+            };
+            // One that is unplugged is not listed; until it is back, the default is used.
+            let chosen = self.ivars().settings.lock().unwrap().voice_input.clone();
+            let inputs = mic::inputs();
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            add("Microphone", None);
+            let default = add("System default", Some(sel!(pickInput:)));
+            if !inputs.iter().any(|i| Some(&i.id) == chosen.as_ref()) {
+                default.setState(NSControlStateValueOn);
+            }
+            for input in &inputs {
+                let i = add(&input.name, Some(sel!(pickInput:)));
+                unsafe { i.setRepresentedObject(Some(&NSString::from_str(&input.id))) };
+                if Some(&input.id) == chosen.as_ref() {
+                    i.setState(NSControlStateValueOn);
+                }
+            }
+        }
+    }
+
     impl Controller {
         #[unsafe(method(submit:))]
         fn submit(&self, _: &AnyObject) {
@@ -126,6 +159,12 @@ define_class!(
         fn pick_voice(&self, item: &NSMenuItem) {
             let Some(model) = voice::MODELS.get(item.tag() as usize) else { return };
             UI.with(|ui| if let Some(ui) = ui.get() { talk::pick(ui, model) });
+        }
+        #[unsafe(method(pickInput:))]
+        fn pick_input(&self, item: &NSMenuItem) {
+            // "System default" carries no ID.
+            let id = item.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string());
+            UI.with(|ui| if let Some(ui) = ui.get() { talk::pick_input(ui, id) });
         }
         #[unsafe(method(stop:))]
         fn stop(&self, _: &AnyObject) {
@@ -493,6 +532,7 @@ impl Ui {
                 i
             })
             .collect();
+        voice_menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         voice_item.setSubmenu(Some(&voice_menu));
         menu.addItem(&voice_item);
         menu.addItem(&NSMenuItem::separatorItem(mtm));

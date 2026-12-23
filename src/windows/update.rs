@@ -1,5 +1,5 @@
-//! What `update.rs` needs from Windows. There are no releases for it yet, so `installed` turns
-//! updates off and nothing else here is reached. Windows cannot exchange two folders in one step,
+//! What `update.rs` needs from Windows. Releases have a signed zip for it, but installing
+//! one is not written yet, so `installed` turns updates off and nothing else here is reached. Windows cannot exchange two folders in one step,
 //! but it can rename a running program, which is enough for `swap`.
 
 use crate::update::Version;

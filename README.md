@@ -79,7 +79,9 @@ To choose the moment yourself, set [`auto_update`](#settings) to `false`. If you
 
 ## Set up on Windows
 
-You need:
+The quickest way is a prebuilt release. Download `DeskPincer-<version>-windows-x86_64.zip` from the [Releases page](https://github.com/ZenFarhat/DeskPincer/releases), unzip it and run `deskpincer.exe`. Windows may warn you the first time, because releases have no certificate from Microsoft's list: click More info, then Run anyway. Releases before 0.2.1 have no Windows download.
+
+To build it yourself instead, you need:
 
 - Windows 10 version 2004 or later
 - Rust
@@ -164,7 +166,7 @@ To remove everything, delete the app and this folder. Voice models are in its `v
 
 ## Updates
 
-On macOS, DeskPincer keeps itself up to date from its [GitHub releases](https://github.com/ZenFarhat/DeskPincer/releases). It looks shortly after it starts and then every six hours, which tells GitHub your IP address but nothing about you or your work. Windows does not have this yet.
+On macOS, DeskPincer keeps itself up to date from its [GitHub releases](https://github.com/ZenFarhat/DeskPincer/releases). It looks shortly after it starts and then every six hours, which tells GitHub your IP address but nothing about you or your work. Windows does not have this yet: download the new version, quit DeskPincer and replace the old `deskpincer.exe`.
 
 - **Only genuine releases.** Each one is signed, and DeskPincer installs nothing that does not match the public key built into it.
 - **Not in your way.** It restarts only while it has nothing to do. If you have a conversation, it waits until the panel has been hidden for half an hour, because a restart forgets the conversation.
@@ -209,7 +211,7 @@ Contributions are welcome. The `master` branch is protected, so changes go in th
 
 ### Releasing
 
-Raise `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, commit, and push a tag with the same number, such as `v0.2.0`. GitHub Actions then builds, signs and publishes the macOS app.
+Raise `version` in `Cargo.toml`, run `cargo build` so that `Cargo.lock` follows, commit, and push a tag with the same number, such as `v0.2.0`. GitHub Actions then builds and signs the macOS and Windows apps, and publishes them together once both have worked.
 
 This needs a signing key, made once with OpenSSL 3 (`brew install openssl@3`; the one that comes with macOS will not do):
 

@@ -7,8 +7,8 @@ use crate::control::{Control, Event, Mark};
 use crate::history::{Entry, History, NOTHING_YET};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
-use crate::update::{Opening, Rest};
-use crate::{ax, capture, mic, voice};
+use crate::update::{self, Opening, Rest};
+use crate::{ax, capture, mic, trust, voice};
 use core_graphics::geometry::CGRect;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -202,6 +202,26 @@ define_class!(
             UI.with(|ui| if let Some(ui) = ui.get() { ui.tick_model(id) });
             self.ivars().agent.reset();
         }
+        #[unsafe(method(allowAll:))]
+        fn allow_all(&self, _: &AnyObject) {
+            UI.with(|ui| if let Some(ui) = ui.get() { trust::toggle(ui) });
+        }
+        #[unsafe(method(checkUpdates:))]
+        fn check_updates(&self, _: &AnyObject) {
+            UI.with(|ui| if let Some(ui) = ui.get() { update::check(ui) });
+        }
+        /// AppKit asks this about each item when a menu opens, which is the time to bring it up to date.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, item: &NSMenuItem) -> bool {
+            let action = item.action();
+            if action == Some(sel!(checkUpdates:)) {
+                item.setTitle(&NSString::from_str(&update::menu_title()));
+            } else if action == Some(sel!(allowAll:)) {
+                let on = self.ivars().ctl.allow_all.load(SeqCst);
+                item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            }
+            action != Some(sel!(allowAll:)) || UI.with(|ui| ui.get().is_some_and(trust::available))
+        }
         #[unsafe(method(quit:))]
         fn quit(&self, _: &AnyObject) {
             UI.with(|ui| if let Some(ui) = ui.get() { ui.quit() });
@@ -299,6 +319,23 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
 impl talk::Panel for Ui {
     fn talk(&self) -> &Talk {
         &self.talk
+    }
+
+    fn control(&self) -> &Control {
+        &self.ctl
+    }
+
+    fn warn(&self, question: &str, text: &str, yes: &str) -> bool {
+        let alert = NSAlert::new(self.mtm);
+        alert.setAlertStyle(NSAlertStyle::Critical);
+        alert.setMessageText(&NSString::from_str(question));
+        alert.setInformativeText(&NSString::from_str(text));
+        // The first button is the one that Return presses.
+        alert.addButtonWithTitle(ns_string!("Cancel"));
+        alert.addButtonWithTitle(&NSString::from_str(yes)).setHasDestructiveAction(true);
+        // Without a Dock icon, the app does not come to the front by itself.
+        NSApplication::sharedApplication(self.mtm).activate();
+        alert.runModal() == NSAlertSecondButtonReturn
     }
 
     fn say(&self, text: String) {
@@ -535,7 +572,9 @@ impl Ui {
         voice_menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         voice_item.setSubmenu(Some(&voice_menu));
         menu.addItem(&voice_item);
+        menu.addItem(&item(trust::TITLE, Some(sel!(allowAll:)), ""));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&item(&update::menu_title(), Some(sel!(checkUpdates:)), ""));
         menu.addItem(&item("Quit DeskPincer", Some(sel!(quit:)), "q"));
         let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         if let Some(b) = status_item.button(mtm) {
@@ -580,12 +619,12 @@ impl Ui {
         ui
     }
 
-    /// Whether a restart would get in nobody's way. None if it would.
-    pub fn rest(&self) -> Option<Rest> {
+    /// Whether a restart would get in nobody's way. None if it would. If the user asked for it, only work counts.
+    pub fn rest(&self, asked: bool) -> Option<Rest> {
         let idle = !self.ctl.busy.load(SeqCst) && !self.ctl.confirming.load(SeqCst) && !self.talk.is_on() && !self.talk.is_downloading();
         let rest = Rest { conversation: !self.history.borrow().entries().is_empty(), visible: self.panel.isVisible() };
         // Someone may still be reading.
-        (idle && self.field_is_empty() && !(rest.conversation && rest.visible)).then_some(rest)
+        (idle && (asked || self.field_is_empty() && !(rest.conversation && rest.visible))).then_some(rest)
     }
 
     pub fn quit(&self) {

@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex};
 /// What a platform's panel has to offer.
 pub trait Panel {
     fn talk(&self) -> &Talk;
+    fn control(&self) -> &Control;
+    /// Asks in a window of its own, where only `yes` agrees. Waits for the answer.
+    fn warn(&self, question: &str, text: &str, yes: &str) -> bool;
     /// Tells the user something without touching the state of the work.
     fn say(&self, text: String);
     /// Shows the panel without taking the keyboard.
@@ -79,6 +82,7 @@ impl Talk {
                 _ => words.clone(),
             },
             (None, Some(percent)) => format!("Downloading for voice… {percent}%"),
+            (None, None) if self.ctl.allow_all.load(SeqCst) => "What should I do? All actions are allowed".into(),
             (None, None) => "What should I do?".into(),
         }
     }

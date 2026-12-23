@@ -6,15 +6,18 @@
 
 use crate::platform::update as system;
 use crate::settings::Settings;
+use crate::talk::Panel;
 use crate::ui::{on_ui, Ui};
-use crate::{mcp, process};
+use crate::{apps, mcp, process};
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc::channel;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const REPOSITORY: &str = "ZenFarhat/DeskPincer";
@@ -127,29 +130,145 @@ fn refused(version: Version) -> bool {
     refused_file().and_then(|f| Ok(std::fs::read_to_string(f)?)).is_ok_and(|t| t.trim() == version.to_string())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Idle,
+    /// Looking, downloading or checking.
+    Working,
+    /// Next to the app, waiting for a good moment to restart.
+    Ready(Version),
+}
+
+/// The one update that can go on at a time, whoever began it.
+struct Progress {
+    stage: Stage,
+    /// Whether it may restart the app by itself, see `Settings::auto_update`.
+    automatic: bool,
+    /// The user asked for an update and has not heard how it went.
+    asked: bool,
+    /// The user wants the restart without the usual wait.
+    now: bool,
+}
+
+static PROGRESS: Mutex<Progress> = Mutex::new(Progress { stage: Stage::Idle, automatic: false, asked: false, now: false });
+
+fn progress() -> MutexGuard<'static, Progress> {
+    PROGRESS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Moves on, and tells the user if they are waiting to hear.
+fn reach(stage: Stage, news: String) {
+    let asked = {
+        let mut p = progress();
+        p.stage = stage;
+        p.now = false;
+        std::mem::take(&mut p.asked)
+    };
+    if asked {
+        on_ui(move |ui| ui.say(news));
+    }
+}
+
+/// What the menu item for `check` says.
+pub fn menu_title() -> String {
+    match progress().stage {
+        Stage::Idle => "Check for Updates…".into(),
+        Stage::Working => "Checking for Updates…".into(),
+        Stage::Ready(version) => format!("Restart to Update to {version}"),
+    }
+}
+
+/// The user chose the menu item: looks for an update, or restarts into the one that is ready.
+pub fn check(ui: &Ui) {
+    let before = {
+        let mut p = progress();
+        p.asked = true;
+        let before = p.stage;
+        match before {
+            Stage::Idle => p.stage = Stage::Working,
+            Stage::Working => {}
+            Stage::Ready(_) => p.now = true,
+        }
+        before
+    };
+    if let Stage::Ready(version) = before {
+        return ui.say(format!("Restarting to update to {version} as soon as I have nothing to do."));
+    }
+    ui.say("Looking for updates…".into());
+    if before == Stage::Idle {
+        std::thread::spawn(run);
+    }
+}
+
 /// Checks now and then for as long as the app runs.
 pub fn start() {
     // A build from `cargo run` is not an installed app.
     if cfg!(debug_assertions) {
         return;
     }
+    progress().automatic = true;
     std::thread::spawn(|| {
         std::thread::sleep(FIRST);
         loop {
-            if let Err(e) = update() {
-                eprintln!("deskpincer: no update: {e:#}");
+            let free = {
+                let mut p = progress();
+                let free = p.stage == Stage::Idle;
+                if free {
+                    p.stage = Stage::Working;
+                }
+                free
+            };
+            if free {
+                run();
             }
             std::thread::sleep(EVERY);
         }
     });
 }
 
-fn update() -> Result<()> {
-    let key = public_key(PUBLIC_KEY)?;
-    let app = system::installed()?;
-    let tag = latest_tag()?;
-    let Some(version) = newer(&tag, Version::current()).filter(|v| !refused(*v)) else { return Ok(()) };
+/// Only for whoever moved the stage from `Idle` to `Working`.
+fn run() {
+    let news = update().unwrap_or_else(|e| {
+        eprintln!("deskpincer: no update: {e:#}");
+        format!("The update did not work: {e:#}.")
+    });
+    reach(Stage::Idle, news);
+}
 
+fn installed() -> Result<PathBuf> {
+    ensure!(!cfg!(debug_assertions), "this is a development build");
+    system::installed()
+}
+
+/// Returns what to tell the user if they asked.
+fn update() -> Result<String> {
+    let app = match installed() {
+        // Nobody would hear of a new version, so there is no need to ask GitHub.
+        Err(e) if !progress().asked => return Err(e),
+        app => app,
+    };
+    let tag = latest_tag()?;
+    let Some(version) = newer(&tag, Version::current()) else {
+        return Ok(format!("You have the latest version, {}.", Version::current()));
+    };
+    let page = format!("https://github.com/{REPOSITORY}/releases/tag/{tag}");
+    if refused(version) {
+        return Ok(format!("Version {version} did not start on this computer before, so I am skipping it. It is at {page}"));
+    }
+    let app = match app {
+        Ok(app) => app,
+        Err(why) => {
+            // A browser in front would get in the way of the work.
+            let opened = !ask(|ui| ui.control().busy.load(SeqCst))? && apps::open_url(&page).is_ok();
+            let place = if opened { "I opened its download page.".into() } else { format!("You can download it from {page}") };
+            return Ok(format!("Version {version} is out, but I cannot install it myself: {why}. {place}"));
+        }
+    };
+    if progress().asked {
+        on_ui(move |ui| ui.say(format!("Downloading version {version}…")));
+    }
+
+    let key = public_key(PUBLIC_KEY)?;
     let folder = Temporary::new()?;
     let name = format!("DeskPincer-{tag}-{}.zip", system::PLATFORM);
     let url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
@@ -162,11 +281,13 @@ fn update() -> Result<()> {
     let new = system::unpack(&zip, &folder.0.join("app"))?;
     let staged = prepare(&new, &app, version)?;
     drop(folder);
+    let itself = if progress().automatic { " Otherwise I do it when you have not needed me for a while." } else { "" };
+    reach(Stage::Ready(version), format!("Version {version} is ready. Choose “Restart to Update” in the menu to install it now, which forgets this conversation.{itself}"));
     let done = install_at_rest(&app, &staged, version);
     if done.is_err() {
         clear(&staged);
     }
-    done
+    done.map(|_| format!("Restarting with version {version}."))
 }
 
 /// Next to the app, because only a move within one disk is instant.
@@ -277,18 +398,27 @@ fn ask<T: Send + 'static>(f: impl FnOnce(&Ui) -> T + Send + 'static) -> Result<T
 fn install_at_rest(app: &Path, staged: &Path, version: Version) -> Result<()> {
     let mut since = Instant::now();
     loop {
-        std::thread::sleep(Duration::from_secs(5));
-        let Some(rest) = ask(|ui| ui.rest())? else {
+        within(Duration::from_secs(5), || progress().now);
+        let (automatic, now) = {
+            let p = progress();
+            (p.automatic, p.now)
+        };
+        if !automatic && !now {
+            continue;
+        }
+        let Some(rest) = ask(move |ui| ui.rest(now))? else {
             since = Instant::now();
+            // With `now`, the wait above is over at once.
+            std::thread::sleep(Duration::from_millis(500));
             continue;
         };
-        if since.elapsed() < if rest.conversation { LONG_REST } else { REST } {
+        if !now && since.elapsed() < if rest.conversation { LONG_REST } else { REST } {
             continue;
         }
         let (app, staged) = (app.to_path_buf(), staged.to_path_buf());
         // On the UI's thread, so that no work can begin between the last look and the end.
         let installed = ask(move |ui| {
-            let rest = ui.rest()?;
+            let rest = ui.rest(now)?;
             let done = install(&app, &staged, version, rest.visible);
             if done.is_ok() {
                 ui.quit();

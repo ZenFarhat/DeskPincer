@@ -10,8 +10,8 @@ use crate::geom::{Point, Rect};
 use crate::history::{Entry, History, NOTHING_YET};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
-use crate::update::{Opening, Rest};
-use crate::{mic, voice};
+use crate::update::{self, Opening, Rest};
+use crate::{mic, trust, voice};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
@@ -50,6 +50,8 @@ const FRAME: u32 = WM_APP + 5;
 const OPEN: usize = 1;
 const NEW_CHAT: usize = 2;
 const QUIT: usize = 3;
+const UPDATE: usize = 4;
+const ALLOW_ALL: usize = 5;
 const MODEL: usize = 10;
 const VOICE: usize = 20;
 /// The system's choice of microphone. The connected ones follow.
@@ -357,6 +359,17 @@ impl talk::Panel for Ui {
         &self.talk
     }
 
+    fn control(&self) -> &Control {
+        &self.ctl
+    }
+
+    fn warn(&self, question: &str, text: &str, _yes: &str) -> bool {
+        // Windows names these buttons itself. "No" is the one that Enter presses.
+        let text = HSTRING::from(format!("{question}\n\n{text}"));
+        let style = MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND;
+        unsafe { MessageBoxW(None, &text, w!("DeskPincer"), style) == IDYES }
+    }
+
     fn say(&self, text: String) {
         self.history.borrow_mut().add(Entry::Note(text.clone()));
         self.view.borrow_mut().reply = text;
@@ -398,12 +411,12 @@ impl talk::Panel for Ui {
 }
 
 impl Ui {
-    /// Whether a restart would get in nobody's way. None if it would.
-    pub fn rest(&self) -> Option<Rest> {
+    /// Whether a restart would get in nobody's way. None if it would. If the user asked for it, only work counts.
+    pub fn rest(&self, asked: bool) -> Option<Rest> {
         let idle = !self.ctl.busy.load(SeqCst) && !self.ctl.confirming.load(SeqCst) && !self.talk.is_on() && !self.talk.is_downloading();
         let rest = Rest { conversation: !self.history.borrow().entries().is_empty(), visible: unsafe { IsWindowVisible(self.panel) }.as_bool() };
         // Someone may still be reading.
-        (idle && self.field_is_empty() && !(rest.conversation && rest.visible)).then_some(rest)
+        (idle && (asked || self.field_is_empty() && !(rest.conversation && rest.visible))).then_some(rest)
     }
 
     /// The window's end does the rest.
@@ -545,7 +558,10 @@ impl Ui {
             add(menu, MF_STRING, NEW_CHAT, "New Conversation");
             add(menu, MF_POPUP, models.0 as usize, "Model");
             add(menu, MF_POPUP, voices.0 as usize, "Voice");
+            let usable = if trust::available(self) { MENU_ITEM_FLAGS(0) } else { MF_GRAYED };
+            add(menu, mark(self.ctl.allow_all.load(SeqCst)) | usable, ALLOW_ALL, trust::TITLE);
             add(menu, MF_SEPARATOR, 0, "");
+            add(menu, MF_STRING, UPDATE, &update::menu_title());
             add(menu, MF_STRING, QUIT, "Quit DeskPincer");
             let mut p = POINT::default();
             let _ = GetCursorPos(&mut p);
@@ -562,6 +578,14 @@ impl Ui {
                 self.show();
             }
             QUIT => self.quit(),
+            UPDATE => {
+                self.let_go();
+                update::check(self);
+            }
+            ALLOW_ALL => {
+                trust::toggle(self);
+                self.let_go();
+            }
             n if (MODEL..MODEL + MODELS.len()).contains(&n) => {
                 {
                     let mut s = self.settings.lock().unwrap();
@@ -1475,6 +1499,10 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
         _ => {}
     }
     let result = DefSubclassProc(hwnd, message, wp, lp);
+    if matches!(message, WM_SETFOCUS | WM_KILLFOCUS) {
+        // The field draws over the hint as the focus changes, without asking for a repaint.
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
     if message == WM_PAINT && id == 1 && GetWindowTextLengthW(hwnd) == 0 {
         with_ui(|ui| {
             let dc = GetDC(Some(hwnd));

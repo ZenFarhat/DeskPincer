@@ -4,8 +4,12 @@ use crate::geom::Rect;
 use crate::provider::Provider;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub const THINKING: &str = "Thinking";
+pub const STILL_THINKING: &str = "Still thinking. Press Esc to stop";
+const LONG: Duration = Duration::from_secs(10);
 
 pub struct Mark {
     pub frame: Rect,
@@ -53,6 +57,8 @@ pub struct Control {
     pub allow_all: AtomicBool,
     pub panel_has_keyboard: AtomicBool,
     pub panel_frame: Mutex<Option<Rect>>,
+    /// Counts the events that show progress, to notice when there is none.
+    progress: AtomicU64,
     stopped: Mutex<Option<Instant>>,
     answer: Mutex<Option<Sender<bool>>>,
     sink: Box<dyn Fn(Event) + Send + Sync>,
@@ -72,6 +78,7 @@ impl Control {
             allow_all: AtomicBool::new(false),
             panel_has_keyboard: AtomicBool::new(false),
             panel_frame: Mutex::new(None),
+            progress: AtomicU64::new(0),
             stopped: Mutex::new(None),
             answer: Mutex::new(None),
             sink: Box::new(sink),
@@ -79,7 +86,26 @@ impl Control {
     }
 
     pub fn emit(&self, e: Event) {
+        if !matches!(e, Event::Account(_) | Event::Providers(..) | Event::Models(..)) {
+            self.progress.fetch_add(1, SeqCst);
+        }
         (self.sink)(e)
+    }
+
+    /// It is the model's turn again. Says so, and says it differently if that takes long.
+    pub fn thinking(self: &Arc<Self>) {
+        self.thinking_for(LONG);
+    }
+
+    fn thinking_for(self: &Arc<Self>, long: Duration) {
+        self.emit(Event::Working(THINKING.into()));
+        let (me, run, since) = (self.clone(), self.run_id(), self.progress.load(SeqCst));
+        std::thread::spawn(move || {
+            std::thread::sleep(long);
+            if me.busy.load(SeqCst) && me.live(run) && me.progress.load(SeqCst) == since {
+                me.emit(Event::Working(STILL_THINKING.into()));
+            }
+        });
     }
 
     pub fn run_id(&self) -> u64 {
@@ -212,6 +238,26 @@ mod tests {
         c.paused.store(true, SeqCst);
         c.halt();
         assert!(!c.go_on(run));
+    }
+
+    #[test]
+    fn a_long_silence_is_mentioned_but_not_after_progress_or_a_stop() {
+        let said = Arc::new(Mutex::new(vec![]));
+        let log = said.clone();
+        let c = Arc::new(Control::new(move |e| if let Event::Working(w) = e { log.lock().unwrap().push(w) }));
+        let wait = || std::thread::sleep(Duration::from_millis(120));
+        c.busy.store(true, SeqCst);
+        c.thinking_for(Duration::from_millis(30));
+        wait();
+        assert_eq!(said.lock().unwrap().drain(..).collect::<Vec<_>>(), [THINKING, STILL_THINKING]);
+        c.thinking_for(Duration::from_millis(30));
+        c.emit(Event::Working("Clicking".into()));
+        wait();
+        assert_eq!(said.lock().unwrap().drain(..).collect::<Vec<_>>(), [THINKING, "Clicking"]);
+        c.thinking_for(Duration::from_millis(30));
+        c.halt();
+        wait();
+        assert_eq!(*said.lock().unwrap(), [THINKING]);
     }
 
     #[test]

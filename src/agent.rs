@@ -224,7 +224,6 @@ impl Agent {
     }
 
     pub fn send(self: &Arc<Self>, text: String) {
-        self.ctl.emit(Event::Working("Thinking".into()));
         {
             let mut waiting = self.waiting.lock().unwrap();
             waiting.push(text);
@@ -232,6 +231,7 @@ impl Agent {
                 self.ctl.interrupted.store(true, SeqCst);
             }
         }
+        self.ctl.thinking();
         let me = self.clone();
         std::thread::spawn(move || {
             let mut state = me.state.lock().unwrap();

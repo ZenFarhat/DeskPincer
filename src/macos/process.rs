@@ -1,48 +1,52 @@
-//! Finding and starting Claude Code, and knowing who is on the other end of the socket.
+//! Finding and starting the providers, and knowing who is on the other end of the socket.
 
 use crate::settings::Settings;
 use anyhow::{anyhow, Result};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 pub use std::os::unix::net::{UnixListener, UnixStream};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-pub const SIGN_IN: &str = "Claude Code is not signed in. Run “claude” in Terminal, sign in, then try again.";
-
 pub fn settings_folder() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::var("HOME")?).join("Library/Application Support/DeskPincer"))
 }
 
-/// Finds `claude` the way the user's own shell does, since apps do not inherit its PATH.
-pub fn find_claude(settings: &Settings) -> Result<PathBuf> {
-    if let Some(p) = &settings.claude_path {
-        return Ok(p.clone());
-    }
-    let out = Command::new("/bin/zsh").args(["-lic", "echo; echo CLAUDE_AT=$(whence -p claude)"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
-    if let Ok(out) = out {
-        let text = String::from_utf8_lossy(&out.stdout);
-        if let Some(p) = text.lines().find_map(|l| l.strip_prefix("CLAUDE_AT=")).filter(|p| p.starts_with('/')) {
-            return Ok(p.into());
-        }
-    }
+/// Finds programs the way the user's own shell does, since apps do not inherit its PATH.
+pub fn find_programs(names: &[&str]) -> Vec<Option<PathBuf>> {
+    let script = format!("echo; for p in {}; do echo \"AT_$p=$(whence -p $p)\"; done", names.join(" "));
+    let out = Command::new("/bin/zsh").args(["-lic", &script]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    [home.join(".local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into()]
-        .into_iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| anyhow!("Claude Code is not installed. Get it from claude.com/claude-code, then sign in by running “claude” in Terminal."))
+    let folders = [home.join(".local/bin"), "/opt/homebrew/bin".into(), "/usr/local/bin".into(), home.join(".opencode/bin")];
+    names
+        .iter()
+        .map(|name| {
+            let at = format!("AT_{name}=");
+            let told = text.lines().find_map(|l| l.strip_prefix(&at)).filter(|p| p.starts_with('/')).map(PathBuf::from);
+            told.or_else(|| folders.iter().map(|f| f.join(name)).find(|p| p.is_file()))
+        })
+        .collect()
 }
 
-pub fn claude_command(claude: &PathBuf) -> Command {
-    let mut c = Command::new(claude);
-    // Claude Code may be a script that needs the `node` next to it.
-    let beside = claude.parent().map(|p| p.display().to_string()).unwrap_or_default();
+/// The program to start for a path from the settings.
+pub fn behind(path: &Path) -> PathBuf {
+    path.into()
+}
+
+pub fn agent_command(program: &Path) -> Command {
+    let mut c = Command::new(program);
+    // It may be a script that needs the `node` next to it.
+    let beside = program.parent().map(|p| p.display().to_string()).unwrap_or_default();
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     c.env("PATH", format!("{beside}:{path}"));
+    // Some are launchers for the real program, so they are ended as a group.
+    c.process_group(0);
     c
 }
 
-/// Ends a process we started. Claude Code cleans up its own children here.
+/// Ends a process we started, along with everything in its group.
 pub struct Leash;
 
 impl Leash {
@@ -51,6 +55,10 @@ impl Leash {
     }
 
     pub fn end(&self, child: &mut Child) {
+        // Once it has been waited for, its number may belong to someone else.
+        if let Ok(None) = child.try_wait() {
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+        }
         let _ = child.kill();
     }
 }

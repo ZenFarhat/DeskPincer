@@ -8,11 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 pub const TITLE: &str = "Dangerously Allow All Actions";
 const QUESTION: &str = "Dangerously allow all actions?";
 const DANGER: &str = "DeskPincer will no longer ask before it sends, buys, deletes or runs something. \
-A mistake, or text on a web page or in an email that misleads Claude, can then do harm that cannot be undone.\n\n\
+A mistake, or text on a web page or in an email that misleads the AI, can then do harm that cannot be undone.\n\n\
 It still stays out of password fields, password managers and security settings, and Esc still stops it.\n\n\
 This lasts until you turn it off or DeskPincer quits or restarts.";
 
-/// Whether the menu item can be used. While Claude works, it could click the item and its warning
+/// Whether the menu item can be used. While it works, it could click the item and its warning
 /// itself, so then it only turns off.
 pub fn available(ui: &Ui) -> bool {
     ui.control().allow_all.load(SeqCst) || !ui.control().busy.load(SeqCst)

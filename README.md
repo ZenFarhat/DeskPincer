@@ -2,38 +2,38 @@
 
 # DeskPincer
 
-Tell Claude what to do on your Mac or Windows PC, by typing or by voice, and watch it happen. It reads the screen, moves the mouse and types, in the apps you already use.
+Tell an AI what to do on your Mac or Windows PC, by typing or by voice, and watch it happen. It reads the screen, moves the mouse and types, in the apps you already use.
 
 - **"Edit this photo in Lightroom so the sky looks more dramatic."** It does the whole edit, checks the result and offers a next step.
 - **"No, the other one."** Correct it at any time. It drops the steps it had planned and follows you.
 - **"Where do I change the font?"** It can circle things on the screen instead of clicking them.
 
-It runs on your Claude subscription, through the Claude Code you already have installed. Written in Rust, with a native interface on each system.
+It runs on the subscription you already have, through [Claude Code, Codex or another provider](#providers) installed on your computer. Written in Rust, with a native interface on each system.
 
-[Privacy](#what-stays-on-your-computer-and-what-is-sent) · [macOS setup](#set-up-on-macos) · [Windows setup](#set-up-on-windows) · [Use](#use) · [Voice](#voice) · [Safety](#safety) · [Settings](#settings) · [Code](#code)
+[Privacy](#what-stays-on-your-computer-and-what-is-sent) · [macOS setup](#set-up-on-macos) · [Windows setup](#set-up-on-windows) · [Providers](#providers) · [Use](#use) · [Voice](#voice) · [Safety](#safety) · [Settings](#settings) · [Code](#code)
 
 ## What stays on your computer and what is sent
 
-DeskPincer itself runs on your computer, but Claude does not. To decide what to do, Claude has to see your screen, so **screenshots and window text go to Anthropic while it works**.
+DeskPincer itself runs on your computer, but the AI does not. To decide what to do, it has to see your screen, so **screenshots and window text go to your [provider](#providers) while it works**: to Anthropic with Claude Code, OpenAI with Codex, Google with Gemini CLI, GitHub and the maker of the chosen model with Copilot. With OpenCode it depends on the model you choose.
 
-|                                                                                                                              | Where it goes                                                                                            |
-| ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| What you type, or say once it is turned into text                                                                            | **Sent to Anthropic**                                                                                    |
-| Screenshots of the display with the front window. That is the whole display, including other windows and notifications on it | **Sent to Anthropic**                                                                                    |
-| Text from the front window: its app, title, buttons, fields and what is in them                                              | **Sent to Anthropic**                                                                                    |
-| The sound of your voice                                                                                                      | Stays local. Kept in memory while it is turned into text, never saved                                    |
-| Clicks, key presses and the safety checks                                                                                    | Local                                                                                                    |
-| Conversation                                                                                                                 | DeskPincer keeps it in memory only and forgets it when you quit. What was already sent is with Anthropic |
-| Settings and voice models                                                                                                    | Local, in the [settings folder](#settings)                                                               |
-| Your Claude login                                                                                                            | Handled by Claude Code. DeskPincer never sees it                                                         |
+|                                                                                                                              | Where it goes                                                                                                                                                                              |
+| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| What you type, or say once it is turned into text                                                                            | **Sent to the provider**                                                                                                                                                                   |
+| Screenshots of the display with the front window. That is the whole display, including other windows and notifications on it | **Sent to the provider**                                                                                                                                                                   |
+| Text from the front window: its app, title, buttons, fields and what is in them                                              | **Sent to the provider**                                                                                                                                                                   |
+| The sound of your voice                                                                                                      | Stays local. Kept in memory while it is turned into text, never saved                                                                                                                      |
+| Clicks, key presses and the safety checks                                                                                    | Local                                                                                                                                                                                      |
+| Conversation                                                                                                                 | DeskPincer keeps it in memory only and forgets it when you quit. What was already sent is with the provider. Gemini CLI, Copilot CLI and OpenCode also keep their own history on your disk |
+| Settings and voice models                                                                                                    | Local, in the [settings folder](#settings)                                                                                                                                                 |
+| Your login                                                                                                                   | Handled by the provider's program. DeskPincer never sees it                                                                                                                                |
 
-**When it is sent.** Only while Claude works on something you asked for: each time it looks at the screen, and after each set of actions. DeskPincer takes no screenshots while it is idle. With the microphone on, though, anything it hears counts as a request and starts work.
+**When it is sent.** Only while it works on something you asked for: each time it looks at the screen, and after each set of actions. DeskPincer takes no screenshots while it is idle. With the microphone on, though, anything it hears counts as a request and starts work.
 
-**What is left out.** DeskPincer's own windows are not in the screenshots, and the content of password fields is not in the window text. Anything else you can see, Claude can see, so close what you do not want to share.
+**What is left out.** DeskPincer's own windows are not in the screenshots, and the content of password fields is not in the window text. Anything else you can see, the AI can see, so close what you do not want to share.
 
-**Who it is sent to.** Requests go through Claude Code under your own account, so Anthropic's terms and your account's privacy settings apply. DeskPincer has no server, account or analytics of its own.
+**Who it is sent to.** Requests go through the provider you chose, under your own account, so its terms and your account's privacy settings apply. DeskPincer never switches to another provider by itself once you have chosen one. DeskPincer has no server, account or analytics of its own.
 
-**Keeping it out of training.** On a Free, Pro, Max or Ultra plan, your Claude account decides whether Anthropic may train new models on your data, including what DeskPincer sends. Turn it off at [claude.ai/settings/data-privacy-controls](https://claude.ai/settings/data-privacy-controls). Anthropic then keeps the data for 30 days instead of 5 years. It is still sent, because Claude has to see the screen to work. Team, Enterprise and API accounts are not used for training unless the organization opted in. This was the policy in December 2026; [Claude Code's data usage page](https://code.claude.com/docs/en/data-usage) has the current one.
+**Keeping it out of training.** Each provider has its own rules, so check its privacy settings. For Claude: on a Free, Pro, Max or Ultra plan, your Claude account decides whether Anthropic may train new models on your data, including what DeskPincer sends. Turn it off at [claude.ai/settings/data-privacy-controls](https://claude.ai/settings/data-privacy-controls). Anthropic then keeps the data for 30 days instead of 5 years. It is still sent, because Claude has to see the screen to work. Team, Enterprise and API accounts are not used for training unless the organization opted in. This was the policy in December 2026; [Claude Code's data usage page](https://code.claude.com/docs/en/data-usage) has the current one.
 
 **Other connections.** Choosing a voice model downloads it once from Hugging Face. On Windows, the speech engine comes from the whisper.cpp page on GitHub the same way. Nothing of yours is sent along. Apps and websites that DeskPincer opens for you use the internet as they always do.
 
@@ -51,7 +51,7 @@ You need:
 
 - macOS 14 or later
 - Rust and the Xcode command line tools
-- Claude Code, signed in (run `claude` once in Terminal)
+- One of the [providers](#providers), signed in. For Claude Code, run `claude` once in Terminal
 
 ```sh
 scripts/bundle.sh
@@ -85,7 +85,7 @@ To build it yourself instead, you need:
 
 - Windows 10 version 2004 or later
 - Rust
-- Claude Code, signed in (run `claude` once in a terminal)
+- One of the [providers](#providers), signed in. For Claude Code, run `claude` once in a terminal
 
 ```powershell
 cargo build --release
@@ -93,6 +93,24 @@ cargo build --release
 ```
 
 It sits in the notification area: click the icon to open the panel, right-click it for the menu. There are no permissions to grant, unless you turned off microphone access for desktop apps and want to use voice. Windows keeps DeskPincer away from programs that run as administrator, so it asks you to do those parts.
+
+## Providers
+
+Choose who does the thinking under **Provider** in the icon's menu. The ones that are not installed are greyed out; install one and it becomes available the next time you open the menu. Until you choose, DeskPincer uses the first one in this list that it finds:
+
+| Provider                                                      | Sign in with          | Uses                                                 |
+| ------------------------------------------------------------- | --------------------- | ---------------------------------------------------- |
+| [Claude Code](https://claude.com/claude-code)                 | `claude`              | Your Claude plan                                     |
+| [Codex](https://developers.openai.com/codex)                  | `codex login`         | Your ChatGPT plan                                    |
+| [Gemini CLI](https://geminicli.com)                           | `gemini`              | Your Google account or API key                       |
+| [GitHub Copilot CLI](https://github.com/features/copilot/cli) | `copilot login`       | Your Copilot plan                                    |
+| [OpenCode](https://opencode.ai)                               | `opencode auth login` | Whatever you connected to it, including local models |
+
+**Model** in the same menu lists what the chosen provider offers. Pick one that understands images, because it has to see the screen. Changing the provider or the model starts a new conversation.
+
+DeskPincer starts each provider with its own tools, plugins and MCP servers switched off, so it has only DeskPincer's three. If one reaches for another tool anyway, for example because a new version changed its options, DeskPincer stops it and tells you.
+
+If you correct Claude Code or Codex while it works, it takes that in as it goes. The others have to stop and start again with your message, which takes a moment longer.
 
 ## Use
 
@@ -129,13 +147,13 @@ Your words appear as you speak if the computer is quick enough, and a pause of a
 
 ## Safety
 
-These rules are in the app (`src/guard.rs`), not only in Claude's instructions:
+These rules are in the app (`src/guard.rs`), not only in the AI's instructions:
 
-- **It asks first** before it clicks things named Send, Delete, Buy, Pay and similar, before Return in a chat app or terminal, and before anything Claude itself marks as hard to undo. No answer counts as no. On Windows it also asks before every click in Settings, and before Enter in File Explorer, search or the Run box, because those can start programs.
+- **It asks first** before it clicks things named Send, Delete, Buy, Pay and similar, before Return in a chat app or terminal, and before anything the AI itself marks as hard to undo. No answer counts as no. On Windows it also asks before every click in Settings, and before Enter in File Explorer, search or the Run box, because those can start programs.
 - **It stays out of** password fields, password managers, system permission prompts, and privacy and security settings.
-- **Claude gets three tools**: `look`, `act` and `point`. It has no shell or direct file access.
+- **The AI gets three tools**: `look`, `act` and `point`. It has no shell and cannot change files directly. Codex can still read the instructions of skills you installed for it.
 
-**Dangerously Allow All Actions** in the icon's menu turns off the questions, after a warning you have to agree to. DeskPincer then sends, buys, deletes and runs things without asking, so a mistake or a misleading web page can do real harm. It still stays out of everything in the second point above, and Esc still stops it. The text field says so while it is on. It is never saved: it ends when you turn it off, or when DeskPincer quits or restarts, also for an update. You cannot turn it on while Claude is working, so that Claude cannot do it for you.
+**Dangerously Allow All Actions** in the icon's menu turns off the questions, after a warning you have to agree to. DeskPincer then sends, buys, deletes and runs things without asking, so a mistake or a misleading web page can do real harm. It still stays out of everything in the second point above, and Esc still stops it. The text field says so while it is on. It is never saved: it ends when you turn it off, or when DeskPincer quits or restarts, also for an update. You cannot turn it on while the AI is working, so that it cannot do it for you.
 
 These rules are a safety net, not a guarantee. They go by the names on screen, so an unlabelled button can slip through, and web pages and emails can contain text written to mislead an AI. Keep an eye on it around money, private messages and anything you cannot undo.
 
@@ -146,16 +164,19 @@ These rules are a safety net, not a guarantee. They go by the names on screen, s
 | macOS   | `~/Library/Application Support/DeskPincer/settings.json` |
 | Windows | `%APPDATA%\DeskPincer\settings.json`                     |
 
-The file appears once you choose a model in the menu; you can also create it yourself. Every setting is optional. Quit and reopen to apply changes.
+The file appears once you choose a provider or model in the menu; you can also create it yourself. Every setting is optional. Quit and reopen to apply changes.
 
 | Setting          | Default            |                                                                                   |
 | ---------------- | ------------------ | --------------------------------------------------------------------------------- |
-| `model`          | `"sonnet"`         | `"sonnet"`, `"opus"` or `"haiku"`. Also in the menu                               |
-| `effort`         | `"medium"`         | `"low"` is quicker, `"high"` makes fewer mistakes                                 |
+| `provider`       |                    | `"claude"`, `"codex"`, `"gemini"`, `"copilot"` or `"opencode"`. Also in the menu  |
+| `model`          | `"sonnet"`         | For Claude Code: `"sonnet"`, `"opus"` or `"haiku"`. Also in the menu              |
+| `models`         |                    | For the others, such as `{"codex": "gpt-6-astra"}`. Also in the menu              |
+| `effort`         | `"medium"`         | `"low"` is quicker, `"high"` makes fewer mistakes. Claude Code and Codex only     |
 | `hotkey`         | `"ctrl+alt+Space"` | Opens or hides the panel                                                          |
 | `takeover`       | `false`            | `true` stops the work whenever you move the mouse, click or type                  |
 | `auto_update`    | `true`             | `false` stops DeskPincer from [updating itself](#updates)                         |
 | `claude_path`    |                    | Where Claude Code is, if DeskPincer cannot find it                                |
+| `provider_paths` |                    | The same for the others, such as `{"codex": "/path/to/codex"}`                    |
 | `voice_model`    |                    | `"turbo"`, `"large"` or `"small"`. Choose it in the menu, which also downloads it |
 | `voice_input`    |                    | The ID of the microphone to use. Choose it in the menu                            |
 | `voice_hotkey`   | `"ctrl+alt+KeyV"`  | Turns the microphone on or off                                                    |
@@ -187,7 +208,7 @@ It needs to be able to change the folder the app is in, which is normally Applic
 
 ## Sharing it
 
-This is meant for your own use with your own plan. Anthropic does not let developers offer Claude.ai login in their apps or route other people's requests through subscription plans; a product would need API keys. See [Claude Code's legal page](https://code.claude.com/docs/en/legal-and-compliance).
+This is meant for your own use with your own plan. Anthropic does not let developers offer Claude.ai login in their apps or route other people's requests through subscription plans; a product would need API keys. Other providers have rules of their own. See [Claude Code's legal page](https://code.claude.com/docs/en/legal-and-compliance).
 
 ## Contributing
 
@@ -195,24 +216,28 @@ Contributions are welcome. The `master` branch is protected, so changes go in th
 
 ## Code
 
-| File                 | Job                                                                                                                                                                                                                                                                                                 |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent.rs`           | Starts Claude Code and exchanges messages with it                                                                                                                                                                                                                                                   |
-| `mcp.rs`             | Offers the tools to Claude Code, and only to the copy it started                                                                                                                                                                                                                                    |
-| `desktop.rs`         | The three tools                                                                                                                                                                                                                                                                                     |
-| `tree.rs`            | Turns a window into the text list Claude reads                                                                                                                                                                                                                                                      |
-| `voice.rs`           | Turns speech into text                                                                                                                                                                                                                                                                              |
-| `talk.rs`            | What the panel does with the microphone                                                                                                                                                                                                                                                             |
-| `history.rs`         | The conversation so far                                                                                                                                                                                                                                                                             |
-| `guard.rs`           | What needs a yes, and what is refused                                                                                                                                                                                                                                                               |
-| `trust.rs`           | Lets the user switch those questions off, after a warning                                                                                                                                                                                                                                           |
-| `control.rs`         | Stopping, pausing and asking, shared by all the others                                                                                                                                                                                                                                              |
-| `settings.rs`        | The settings file                                                                                                                                                                                                                                                                                   |
-| `takeover.rs`        | Decides when your mouse or keyboard takes over                                                                                                                                                                                                                                                      |
-| `update.rs`          | Installs new releases                                                                                                                                                                                                                                                                               |
-| `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `mic.rs` (microphone), `process.rs` (starting Claude Code and the speech engine), `ui.rs` (panel, overlay and icon) |
+| File                 | Job                                                                                                                                                                                                                                                                                                           |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent.rs`           | Starts the provider and exchanges messages with it                                                                                                                                                                                                                                                            |
+| `provider.rs`        | The providers, and which are installed                                                                                                                                                                                                                                                                        |
+| `wire.rs`, `wire/`   | What to say to each provider, and how to hold it to our tools                                                                                                                                                                                                                                                 |
+| `mcp.rs`             | Offers the tools to the provider, and only to the copy it started                                                                                                                                                                                                                                             |
+| `desktop.rs`         | The three tools                                                                                                                                                                                                                                                                                               |
+| `tree.rs`            | Turns a window into the text list the AI reads                                                                                                                                                                                                                                                                |
+| `voice.rs`           | Turns speech into text                                                                                                                                                                                                                                                                                        |
+| `talk.rs`            | What the panel does with the microphone                                                                                                                                                                                                                                                                       |
+| `history.rs`         | The conversation so far                                                                                                                                                                                                                                                                                       |
+| `guard.rs`           | What needs a yes, and what is refused                                                                                                                                                                                                                                                                         |
+| `trust.rs`           | Lets the user switch those questions off, after a warning                                                                                                                                                                                                                                                     |
+| `control.rs`         | Stopping, pausing and asking, shared by all the others                                                                                                                                                                                                                                                        |
+| `settings.rs`        | The settings file                                                                                                                                                                                                                                                                                             |
+| `takeover.rs`        | Decides when your mouse or keyboard takes over                                                                                                                                                                                                                                                                |
+| `update.rs`          | Installs new releases                                                                                                                                                                                                                                                                                         |
+| `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `mic.rs` (microphone), `process.rs` (finding and starting providers and the speech engine), `ui.rs` (panel, overlay and icon) |
 
 `cargo test` runs the tests. `cargo run -- tool look '{}'` tries a tool from a terminal. This works in debug builds only, and saves its screenshot in the temporary folder.
+
+After changing how a provider is started, also run the ignored tests in `agent.rs` against the real program, and check which tools it offers its model. Some providers ignore an option they do not understand, and then have all their own tools.
 
 ### Releasing
 

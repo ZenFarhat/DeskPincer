@@ -8,6 +8,7 @@ use crate::agent::Agent;
 use crate::control::{Control, Event, Mark};
 use crate::geom::{Point, Rect};
 use crate::history::{Entry, History, NOTHING_YET};
+use crate::provider::{self, Provider};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
 use crate::update::{self, Opening, Rest};
@@ -38,7 +39,6 @@ const MAX_HISTORY: f64 = 440.0;
 /// Room around the panel for its shadow.
 const EDGE: f64 = 14.0;
 const ROUND: f64 = 12.0;
-const MODELS: [(&str, &str); 3] = [("sonnet", "Sonnet (recommended)"), ("opus", "Opus (more careful, slower)"), ("haiku", "Haiku (fastest)")];
 
 const PANEL_CLASS: PCWSTR = w!("DeskPincerPanel");
 const EVENTS: u32 = WM_APP + 1;
@@ -52,10 +52,12 @@ const NEW_CHAT: usize = 2;
 const QUIT: usize = 3;
 const UPDATE: usize = 4;
 const ALLOW_ALL: usize = 5;
-const MODEL: usize = 10;
+const PROVIDER: usize = 10;
 const VOICE: usize = 20;
 /// The system's choice of microphone. The connected ones follow.
 const INPUT: usize = 100;
+/// Some providers offer hundreds, so these come last.
+const MODEL: usize = 1000;
 
 thread_local! {
     static UI: OnceCell<Ui> = const { OnceCell::new() };
@@ -277,6 +279,9 @@ pub struct Ui {
     begun: Instant,
     drawn: RefCell<Overlay>,
     account: RefCell<String>,
+    providers: RefCell<(Vec<(Provider, bool)>, Provider)>,
+    /// ID and title, and the one in use.
+    models: RefCell<(Vec<(String, String)>, String)>,
 }
 
 pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>, opening: Opening, startup_note: Option<String>) {
@@ -486,7 +491,9 @@ impl Ui {
                 last_draw: Cell::new(Instant::now()),
                 begun: Instant::now(),
                 drawn: RefCell::new(Overlay { area: Rect::default(), border: false, marks: vec![], picture: None }),
-                account: RefCell::new("Connecting to Claude…".into()),
+                account: RefCell::new("Connecting…".into()),
+                providers: RefCell::new((vec![], Provider::Claude)),
+                models: RefCell::default(),
             };
             ui.rescale();
             Ok(ui)
@@ -528,14 +535,31 @@ impl Ui {
 
     fn menu(&self) {
         let inputs = mic::inputs();
+        // The list may change while the menu is open.
+        let offered = self.models.borrow().clone();
+        // For the next time the menu opens.
+        self.agent.look_for_providers();
         let picked = unsafe {
-            let (Ok(menu), Ok(models), Ok(voices)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else { return };
+            let (Ok(menu), Ok(providers), Ok(models), Ok(voices)) = (CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu(), CreatePopupMenu()) else { return };
             let add = |m: HMENU, flags, id, title: &str| {
                 let _ = AppendMenuW(m, flags, id, &HSTRING::from(title));
             };
-            let current = self.settings.lock().unwrap().model.clone();
-            for (n, (id, title)) in MODELS.iter().enumerate() {
-                add(models, if *id == current { MF_STRING | MF_CHECKED } else { MF_STRING }, MODEL + n, title);
+            {
+                let (list, current) = &*self.providers.borrow();
+                for (n, p) in provider::ALL.into_iter().enumerate() {
+                    let tick = if p == *current { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    if list.contains(&(p, true)) {
+                        add(providers, tick, PROVIDER + n, p.name());
+                    } else {
+                        add(providers, tick | MF_GRAYED, PROVIDER + n, &format!("{} (not installed)", p.name()));
+                    }
+                }
+            }
+            for (n, (id, title)) in offered.0.iter().enumerate() {
+                add(models, if *id == offered.1 { MF_STRING | MF_CHECKED } else { MF_STRING }, MODEL + n, &title.replace('&', "&&"));
+            }
+            if offered.0.is_empty() {
+                add(models, MF_STRING | MF_GRAYED, 0, "Not known yet");
             }
             let chosen = self.talk.chosen();
             for (n, model) in voice::MODELS.iter().enumerate() {
@@ -556,6 +580,7 @@ impl Ui {
             add(menu, MF_SEPARATOR, 0, "");
             add(menu, MF_STRING, OPEN, "Open DeskPincer");
             add(menu, MF_STRING, NEW_CHAT, "New Conversation");
+            add(menu, MF_POPUP, providers.0 as usize, "Provider");
             add(menu, MF_POPUP, models.0 as usize, "Model");
             add(menu, MF_POPUP, voices.0 as usize, "Voice");
             let usable = if trust::available(self) { MENU_ITEM_FLAGS(0) } else { MF_GRAYED };
@@ -586,14 +611,8 @@ impl Ui {
                 trust::toggle(self);
                 self.let_go();
             }
-            n if (MODEL..MODEL + MODELS.len()).contains(&n) => {
-                {
-                    let mut s = self.settings.lock().unwrap();
-                    s.model = MODELS[n - MODEL].0.into();
-                    let _ = s.save();
-                }
-                self.agent.reset();
-            }
+            n if (PROVIDER..PROVIDER + provider::ALL.len()).contains(&n) => self.agent.choose_provider(provider::ALL[n - PROVIDER]),
+            n if (MODEL..MODEL + offered.0.len()).contains(&n) => self.agent.choose_model(&offered.0[n - MODEL].0),
             n if (VOICE..VOICE + voice::MODELS.len()).contains(&n) => {
                 self.let_go();
                 talk::pick(self, &voice::MODELS[n - VOICE]);
@@ -766,6 +785,14 @@ impl Ui {
                 }
                 return;
             }
+            Event::Providers(list, current) => {
+                self.providers.replace((list, current));
+                return;
+            }
+            Event::Models(list, current) => {
+                self.models.replace((list, current));
+                return;
+            }
             Event::Account(text) => {
                 self.account.replace(text);
                 return;
@@ -824,7 +851,7 @@ impl Ui {
             for e in history.entries() {
                 match e {
                     Entry::You(t) => add(Style::You, t),
-                    Entry::Claude(t) => add(Style::Plain, t),
+                    Entry::Reply(t) => add(Style::Plain, t),
                     Entry::Step(t) | Entry::Note(t) => add(Style::Step, t),
                     Entry::NewConversation => add(Style::Divider, "New conversation"),
                 }

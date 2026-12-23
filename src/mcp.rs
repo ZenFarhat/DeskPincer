@@ -1,6 +1,6 @@
-//! Serves the desktop tools to Claude Code over MCP.
+//! Serves the desktop tools to the provider over MCP.
 //!
-//! Claude Code starts `deskpincer mcp-bridge <socket>`, which only copies bytes to the running
+//! The provider starts `deskpincer mcp-bridge <socket>`, which only copies bytes to the running
 //! app. The app does the work itself, because it is the one with the system permissions.
 
 use crate::desktop::{tool_list, Desktop};
@@ -20,14 +20,14 @@ pub fn already_running(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
-/// `claude_pid` is the process we started. Only its descendants may use the socket: this
+/// `provider_pid` is the process we started. Only its descendants may use the socket: this
 /// app can click anywhere, and other programs must not borrow that power.
-pub fn serve(path: &Path, desktop: Arc<Desktop>, claude_pid: Arc<AtomicU32>) -> Result<()> {
+pub fn serve(path: &Path, desktop: Arc<Desktop>, provider_pid: Arc<AtomicU32>) -> Result<()> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let root = claude_pid.load(SeqCst);
+            let root = provider_pid.load(SeqCst);
             if root == 0 || !peer_pid(&stream).is_some_and(|p| descends_from(p, root)) {
                 eprintln!("deskpincer: refused a connection from an unknown process");
                 continue;

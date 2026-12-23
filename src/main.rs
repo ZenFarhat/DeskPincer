@@ -7,6 +7,7 @@ mod geom;
 mod guard;
 mod history;
 mod mcp;
+mod provider;
 mod settings;
 mod talk;
 mod takeover;
@@ -14,6 +15,7 @@ mod tree;
 mod trust;
 mod update;
 mod voice;
+mod wire;
 
 #[cfg(target_os = "macos")]
 #[path = "macos/mod.rs"]
@@ -106,7 +108,7 @@ fn app(opening: update::Opening) -> anyhow::Result<()> {
     }
     let agent = agent::Agent::new(ctl.clone(), settings.clone(), socket.clone());
     let desk = Arc::new(desktop::Desktop::new(ctl.clone()));
-    mcp::serve(&socket, desk, agent.claude_pid.clone())?;
+    mcp::serve(&socket, desk, agent.pid.clone())?;
 
     let stopper = agent.clone();
     hooks::watch(ctl.clone(), move |why| stopper.stop(why));

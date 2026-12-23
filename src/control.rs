@@ -44,6 +44,8 @@ pub struct Control {
     pub interrupted: AtomicBool,
     /// Whether any touch of the mouse or keyboard stops the agent, see `Settings::takeover`.
     pub takeover: AtomicBool,
+    /// The user chose not to be asked before risky actions, see `trust.rs`.
+    pub allow_all: AtomicBool,
     pub panel_has_keyboard: AtomicBool,
     pub panel_frame: Mutex<Option<Rect>>,
     stopped: Mutex<Option<Instant>>,
@@ -62,6 +64,7 @@ impl Control {
             paused: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
             takeover: AtomicBool::new(false),
+            allow_all: AtomicBool::new(false),
             panel_has_keyboard: AtomicBool::new(false),
             panel_frame: Mutex::new(None),
             stopped: Mutex::new(None),

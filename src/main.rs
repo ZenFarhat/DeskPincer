@@ -11,6 +11,7 @@ mod settings;
 mod talk;
 mod takeover;
 mod tree;
+mod trust;
 mod update;
 mod voice;
 

@@ -332,6 +332,7 @@ impl Desktop {
     fn clear(&self, run: u64, verdict: Verdict, risk: &Option<String>) -> Result<bool> {
         let question = match (verdict, risk) {
             (Verdict::Refuse(why), _) => bail!("{why}"),
+            _ if self.ctl.allow_all.load(SeqCst) => return Ok(false),
             (Verdict::Ask(what), Some(r)) => format!("{what}\n{}", tree::clip(r, 140)),
             (Verdict::Ask(what), None) => what,
             (Verdict::Go, Some(r)) => tree::clip(r, 140),
@@ -502,7 +503,7 @@ impl Desktop {
                 }
                 say(format!("Pressing {keys}"));
                 // One yes covers one press.
-                let times = if guard::key(&t, &combo) == Verdict::Go { times.unwrap_or(1).clamp(1, 50) } else { 1 };
+                let times = if ctl.allow_all.load(SeqCst) || guard::key(&t, &combo) == Verdict::Go { times.unwrap_or(1).clamp(1, 50) } else { 1 };
                 for _ in 0..times {
                     if !ctl.go_on(run) {
                         bail!("Stopped.");
@@ -626,6 +627,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn steps_parse_as_documented() {
@@ -642,6 +644,28 @@ mod tests {
         .unwrap();
         assert_eq!(a.actions.len(), 8);
         assert!(a.actions[1].risk.is_some() && a.actions[0].risk.is_none());
+    }
+
+    #[test]
+    fn allowing_everything_skips_questions_but_not_refusals() {
+        let asked = Arc::new(AtomicBool::new(false));
+        let (seen, ctl) = (asked.clone(), Arc::new_cyclic(|me: &std::sync::Weak<Control>| {
+            let (me, asked) = (me.clone(), asked.clone());
+            Control::new(move |e| {
+                if let Event::Confirm(_) = e {
+                    asked.store(true, SeqCst);
+                    me.upgrade().unwrap().answer(false);
+                }
+            })
+        }));
+        let desk = Desktop::new(ctl.clone());
+        let ask = || Verdict::Ask("Send".into());
+        assert!(desk.clear(0, ask(), &None).is_err() && seen.swap(false, SeqCst));
+        ctl.allow_all.store(true, SeqCst);
+        assert!(desk.clear(0, ask(), &None).is_ok());
+        assert!(desk.clear(0, Verdict::Go, &Some("Buys it".into())).is_ok());
+        assert!(!seen.load(SeqCst));
+        assert!(desk.clear(0, Verdict::Refuse("Password".into()), &None).is_err());
     }
 
     #[test]

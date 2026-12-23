@@ -135,6 +135,8 @@ These rules are in the app (`src/guard.rs`), not only in Claude's instructions:
 - **It stays out of** password fields, password managers, system permission prompts, and privacy and security settings.
 - **Claude gets three tools**: `look`, `act` and `point`. It has no shell or direct file access.
 
+**Dangerously Allow All Actions** in the icon's menu turns off the questions, after a warning you have to agree to. DeskPincer then sends, buys, deletes and runs things without asking, so a mistake or a misleading web page can do real harm. It still stays out of everything in the second point above, and Esc still stops it. The text field says so while it is on. It is never saved: it ends when you turn it off, or when DeskPincer quits or restarts, also for an update. You cannot turn it on while Claude is working, so that Claude cannot do it for you.
+
 These rules are a safety net, not a guarantee. They go by the names on screen, so an unlabelled button can slip through, and web pages and emails can contain text written to mislead an AI. Keep an eye on it around money, private messages and anything you cannot undo.
 
 ## Settings
@@ -168,11 +170,13 @@ To remove everything, delete the app and this folder. Voice models are in its `v
 
 On macOS, DeskPincer keeps itself up to date from its [GitHub releases](https://github.com/ZenFarhat/DeskPincer/releases). It looks shortly after it starts and then every six hours, which tells GitHub your IP address but nothing about you or your work. Windows does not have this yet: download the new version, quit DeskPincer and replace the old `deskpincer.exe`.
 
+**Check for Updates** in the icon's menu looks right away, on both systems. On macOS it downloads what it finds, and the menu item then becomes **Restart to Update**. On Windows it opens the download page.
+
 - **Only genuine releases.** Each one is signed, and DeskPincer installs nothing that does not match the public key built into it.
 - **Not in your way.** It restarts only while it has nothing to do. If you have a conversation, it waits until the panel has been hidden for half an hour, because a restart forgets the conversation.
 - **Never half done.** The new version replaces the old one in a single step. If it does not start, the old one comes back and skips that version.
 
-It needs to be able to change the folder the app is in, which is normally Applications. To turn updates off, set [`auto_update`](#settings) to `false`.
+It needs to be able to change the folder the app is in, which is normally Applications. To turn automatic updates off, set [`auto_update`](#settings) to `false`. You can still check from the menu, and nothing is installed until you choose to restart.
 
 ## Known limits
 
@@ -201,6 +205,7 @@ Contributions are welcome. The `master` branch is protected, so changes go in th
 | `talk.rs`            | What the panel does with the microphone                                                                                                                                                                                                                                                             |
 | `history.rs`         | The conversation so far                                                                                                                                                                                                                                                                             |
 | `guard.rs`           | What needs a yes, and what is refused                                                                                                                                                                                                                                                               |
+| `trust.rs`           | Lets the user switch those questions off, after a warning                                                                                                                                                                                                                                           |
 | `control.rs`         | Stopping, pausing and asking, shared by all the others                                                                                                                                                                                                                                              |
 | `settings.rs`        | The settings file                                                                                                                                                                                                                                                                                   |
 | `takeover.rs`        | Decides when your mouse or keyboard takes over                                                                                                                                                                                                                                                      |

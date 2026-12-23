@@ -2,30 +2,95 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Tries the builds when packaging changes, without publishing anything.
+  pull_request:
+    paths: ['.github/workflows/release.yml', 'scripts/**']
 permissions:
-  contents: write
+  contents: read
 jobs:
-  release:
-    runs-on: macos-latest
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - name: Check that the tag matches Cargo.toml
+      - id: version
+        name: Check that the tag matches Cargo.toml
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
             exit 1
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
       - name: Build app bundle
         # A zsh script: run it directly, not through bash.
         run: ./scripts/bundle.sh
       - name: Zip app
         run: |
           # macos-latest is Apple silicon, and the build is for that only.
-          zip="DeskPincer-${GITHUB_REF_NAME}-macos-arm64.zip"
           codesign --verify --strict dist/DeskPincer.app
-          ditto -c -k --keepParent dist/DeskPincer.app "$zip"
-          shasum -a 256 "$zip" > "$zip.sha256"
+          ditto -c -k --keepParent dist/DeskPincer.app "DeskPincer-v$VERSION-macos-arm64.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: DeskPincer-*.zip
+          if-no-files-found: error
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TARGET: x86_64-pc-windows-msvc
+      # Without this, it would only start where the Visual C++ Redistributable is installed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build program
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Check that it starts
+        run: |
+          found=$("target/$TARGET/release/deskpincer.exe" version | tr -d '\r')
+          if [ "$found" != "$VERSION" ]; then
+            echo "::error::The program says it is version '$found', not $VERSION"
+            exit 1
+          fi
+      - name: Zip program
+        run: |
+          mkdir -p dist/DeskPincer
+          cp "target/$TARGET/release/deskpincer.exe" dist/DeskPincer/
+          cd dist && 7z a -tzip "../DeskPincer-v$VERSION-windows-x86_64.zip" DeskPincer
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: DeskPincer-*.zip
+          if-no-files-found: error
+
+  # Only when both builds worked, so that no release lacks one of them.
+  publish:
+    needs: [check, macos, windows]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
       - name: Sign for automatic updates
         # The app installs only what this key signed. Checking the result against the public key in
         # the repository catches a wrong or missing secret before anything is published.
@@ -36,17 +101,16 @@ jobs:
             echo "::error::The secret UPDATE_SIGNING_KEY is missing. See Releasing in README.md."
             exit 1
           fi
-          zip="DeskPincer-${GITHUB_REF_NAME}-macos-arm64.zip"
-          # The openssl that comes with macOS cannot do this.
-          openssl="$(brew --prefix openssl@3)/bin/openssl"
           key="$RUNNER_TEMP/update-key.pem"
           trap 'rm -f "$key"' EXIT
           (umask 077 && printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
-          "$openssl" pkeyutl -sign -rawin -inkey "$key" -in "$zip" -out "$zip.sig"
-          "$openssl" pkeyutl -verify -rawin -pubin -inkey scripts/update-public-key.pem -in "$zip" -sigfile "$zip.sig"
+          cd release
+          for zip in *.zip; do
+            sha256sum "$zip" > "$zip.sha256"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$zip" -out "$zip.sig"
+            openssl pkeyutl -verify -rawin -pubin -inkey ../scripts/update-public-key.pem -in "$zip" -sigfile "$zip.sig"
+          done
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          zip="DeskPincer-${GITHUB_REF_NAME}-macos-arm64.zip"
-          gh release create "$GITHUB_REF_NAME" "$zip" "$zip.sha256" "$zip.sig" --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes

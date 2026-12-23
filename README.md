@@ -79,7 +79,7 @@ To choose the moment yourself, set [`auto_update`](#settings) to `false`. If you
 
 ## Set up on Windows
 
-The quickest way is a prebuilt release. Download `DeskPincer-<version>-windows-x86_64.zip` from the [Releases page](https://github.com/ZenFarhat/DeskPincer/releases), unzip it and run `deskpincer.exe`. Windows may warn you the first time, because releases have no certificate from Microsoft's list: click More info, then Run anyway. Releases before 0.2.1 have no Windows download.
+The quickest way is a prebuilt release. Download `DeskPincer-<version>-windows-x86_64.zip` from the [Releases page](https://github.com/ZenFarhat/DeskPincer/releases), unzip it and run `deskpincer.exe`. Windows may warn you the first time, because releases are not signed with a certificate it knows: click More info, then Run anyway. Releases before 0.2.1 have no Windows download.
 
 To build it yourself instead, you need:
 

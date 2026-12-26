@@ -113,46 +113,24 @@ fn tap_key(code: CGKeyCode, flags: CGEventFlags) -> Result<()> {
     Ok(())
 }
 
-/// Types text of any script. Line breaks and tabs become real key presses.
-/// `go_on` is asked between chunks, so a stop takes effect in the middle of a long text.
+/// Types text in short batches, checking for a stop before each batch or special key.
 pub fn type_text(text: &str, go_on: impl Fn() -> bool) -> Result<()> {
-    let mut chunk = String::new();
-    let flush = |chunk: &mut String| -> Result<()> {
-        if !chunk.is_empty() {
+    use crate::typing::{self, Part};
+    let source = source()?;
+    typing::type_text(text, go_on, |part| match part {
+        Part::Return => tap_key(KeyCode::RETURN, CGEventFlags::empty()),
+        Part::Tab => tap_key(KeyCode::TAB, CGEventFlags::empty()),
+        Part::Text(text) => {
             for down in [true, false] {
-                let e = CGEvent::new_keyboard_event(source()?, 0, down).map_err(|_| anyhow!("Could not create a key event"))?;
+                let e = CGEvent::new_keyboard_event(source.clone(), 0, down).map_err(|_| anyhow!("Could not create a key event"))?;
                 e.set_flags(CGEventFlags::empty());
-                e.set_string(chunk);
+                e.set_string(text);
                 post(&e);
             }
-            ms(12);
-            chunk.clear();
+            ms(typing::BATCH_DELAY_MS);
+            Ok(())
         }
-        Ok(())
-    };
-    for c in text.replace("\r\n", "\n").chars() {
-        if !go_on() {
-            bail!("Stopped while typing.");
-        }
-        match c {
-            '\n' | '\r' => {
-                flush(&mut chunk)?;
-                tap_key(KeyCode::RETURN, CGEventFlags::empty())?;
-            }
-            '\t' => {
-                flush(&mut chunk)?;
-                tap_key(KeyCode::TAB, CGEventFlags::empty())?;
-            }
-            c => {
-                chunk.push(c);
-                // macOS delivers at most 20 UTF-16 units per event.
-                if chunk.encode_utf16().count() >= 16 {
-                    flush(&mut chunk)?;
-                }
-            }
-        }
-    }
-    flush(&mut chunk)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]

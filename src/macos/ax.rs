@@ -154,6 +154,10 @@ impl El {
         self.el("AXParent")
     }
 
+    pub fn tree_children(&self, _role: &str) -> Vec<El> {
+        self.els("AXChildren")
+    }
+
     pub fn visible_rows(&self) -> Vec<El> {
         self.els("AXVisibleRows")
     }
@@ -203,11 +207,15 @@ impl El {
             "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize",
             "AXEnabled", "AXFocused", "AXPlaceholderValue", "AXHelp", "AXSelected", "AXChildren",
         ];
-        let names: Vec<CFString> = NAMES.iter().map(|n| CFString::new(n)).collect();
-        let names = CFArray::from_CFTypes(&names);
+        thread_local! {
+            // Attribute names are immutable. Build them once per reader thread, not per node.
+            static ATTRIBUTES: CFArray<CFString> = CFArray::from_CFTypes(
+                &NAMES.iter().map(|n| CFString::new(n)).collect::<Vec<_>>()
+            );
+        }
         let mut out = std::ptr::null();
         let values: CFArray = unsafe {
-            let err = AXUIElementCopyMultipleAttributeValues(self.0, names.as_concrete_TypeRef(), 0, &mut out);
+            let err = ATTRIBUTES.with(|names| AXUIElementCopyMultipleAttributeValues(self.0, names.as_concrete_TypeRef(), 0, &mut out));
             if err != kAXErrorSuccess || out.is_null() {
                 return None;
             }
@@ -227,7 +235,7 @@ impl El {
             focused: get(8).and_then(|v| as_bool(&v)).unwrap_or(false),
             selected: get(11).and_then(|v| as_bool(&v)).unwrap_or(false),
             hidden: false,
-            children: get(12).map(|v| as_elements(&v)).unwrap_or_default(),
+            children: Some(get(12).map(|v| as_elements(&v)).unwrap_or_default()),
         })
     }
 }

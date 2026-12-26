@@ -319,10 +319,12 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
             Opening::Visible => ui.appear(),
             Opening::Hidden => {}
         }
-        if ui.permitted() {
-            if let Some(note) = startup_note {
-                ui.handle(Event::Problem(note));
+        let permitted = ui.permitted();
+        if let Some(mut note) = startup_note {
+            if !permitted {
+                note += &format!("\n\n{}", Access::here().request());
             }
+            ui.handle(Event::Problem(note));
         }
     });
     agent.warm_up();
@@ -365,8 +367,7 @@ impl talk::Panel for Ui {
 
     /// Stays visible but hands the keyboard back to the app underneath.
     fn let_go(&self) {
-        self.panel.orderOut(None);
-        self.panel.orderFrontRegardless();
+        release_keyboard(&self.panel);
         self.ctl.panel_has_keyboard.store(self.panel.isKeyWindow(), SeqCst);
     }
 
@@ -393,6 +394,24 @@ impl talk::Panel for Ui {
         self.mic.setContentTintColor(Some(&color));
         self.mic.setToolTip(Some(&tip));
     }
+}
+
+/// Ordering a nonactivating panel out releases AppKit's keyboard grab. Keep the
+/// out/front pair in one unanimated transaction so submitting never visibly hides it.
+fn release_keyboard(panel: &NSPanel) {
+    if !panel.isKeyWindow() || !panel.isVisible() {
+        return;
+    }
+    let animation = panel.animationBehavior();
+    panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    NSAnimationContext::beginGrouping();
+    let context = NSAnimationContext::currentContext();
+    context.setDuration(0.0);
+    context.setAllowsImplicitAnimation(false);
+    panel.orderOut(None);
+    panel.orderFrontRegardless();
+    NSAnimationContext::endGrouping();
+    panel.setAnimationBehavior(animation);
 }
 
 impl Ui {

@@ -73,9 +73,9 @@ DeskPincer [updates itself](#updates). To update a copy you built, quit DeskPinc
 
 Releases are signed ad hoc, which means without a certificate from Apple, and are not notarized. Doing both properly needs a paid Apple Developer ID, about $99 a year. That is why macOS makes you click Open Anyway.
 
-macOS also ties the Accessibility and Screen Recording permissions to the app's signature. An ad-hoc signature is different in every version, so **an update or a rebuild can reset them**. That includes automatic updates: they need no Open Anyway, but afterwards DeskPincer may tell you that a permission is missing. Allow it again in Privacy & Security, and DeskPincer carries on by itself. If the switch is already on, remove DeskPincer from the list with the minus button and add it again.
+macOS also ties the Accessibility and Screen Recording permissions to the app's signature. An ad-hoc signature is different in every build, and macOS can leave an old, enabled-looking entry that no longer works. **On the first launch of each new build, DeskPincer resets its own Accessibility and Screen Recording grants**, then asks you to enable them again in Privacy & Security. This covers automatic updates, manual replacements and rebuilds with the same version number. It also runs once when you first install this permission-reset behaviour. Ordinary relaunches and permission-triggered restarts keep your new grants. Other apps' permissions and your microphone grant are untouched. If macOS refuses a reset, DeskPincer reports it so you can remove its entry with the minus button and add it again.
 
-To choose the moment yourself, set [`auto_update`](#settings) to `false`. If you have your own signing certificate, `scripts/bundle.sh` uses it and your permissions survive rebuilds, but an automatic update would replace that copy with an ad-hoc signed one.
+To choose the moment yourself, set [`auto_update`](#settings) to `false`. If you have your own signing certificate, `scripts/bundle.sh` uses it. DeskPincer still resets its two desktop permissions once per new build, including certificate-signed builds.
 
 ## Set up on Windows
 
@@ -238,6 +238,10 @@ Contributions are welcome. The `master` branch is protected, so changes go in th
 | `macos/`, `windows/` | The same modules for each system: `apps.rs` (front app, opening things), `ax.rs` (reading windows), `capture.rs` (screenshots), `input.rs` and `hooks.rs` (mouse and keyboard), `mic.rs` (microphone), `process.rs` (finding and starting providers and the speech engine), `ui.rs` (panel, overlay and icon) |
 
 `cargo test` runs the tests. `cargo run -- tool look '{}'` tries a tool from a terminal. This works in debug builds only, and saves its screenshot in the temporary folder.
+
+Desktop actions batch text in short Unicode-safe chunks on both systems, with a stop check before each chunk, Return or Tab. For 1,000 plain-text characters, the deliberate typing pauses total about 0.5 seconds (previously 2 seconds on Windows and 0.76 seconds on macOS). These are pause totals, not end-to-end timings: input delivery, the target app and the provider add their own time.
+
+`wait_for` stops reading the accessibility tree as soon as its text appears. Windows defers child queries until a node is visible, and macOS reuses its accessibility attribute names. Each observation shares one tree-reading time budget across the window and its popups. Actions also reuse the click target already checked by the safety rules, and avoid adding another fixed pause after an explicit readiness wait. `cargo test typing::` and `cargo test tree::` check batching, cancellation, early exits, visibility and password redaction without typing into your apps.
 
 After changing how a provider is started, also run the ignored tests in `agent.rs` against the real program, and check which tools it offers its model. Some providers ignore an option they do not understand, and then have all their own tools.
 

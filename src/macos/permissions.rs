@@ -5,7 +5,8 @@ use super::{ax, capture, update as system};
 use crate::control::Event;
 use crate::ui::{on_ui, post};
 use crate::update::GRANTED;
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -14,6 +15,59 @@ const OFTEN: Duration = Duration::from_secs(1);
 /// Once the user seems to have left it for later.
 const SELDOM: Duration = Duration::from_secs(10);
 const PATIENCE: Duration = Duration::from_secs(600);
+const BUNDLE_ID: &str = "local.deskpincer.app";
+const RESET_SERVICES: [&str; 2] = ["Accessibility", "ScreenCapture"];
+
+/// A replacement signed ad hoc can leave enabled-looking grants for the old code.
+/// CDHash also catches local rebuilds with an unchanged version number. This is only
+/// a change detector; macOS and the updater still perform signature verification.
+pub fn prepare_build() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let Some(app) = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app")) else {
+        return Ok(());
+    };
+    let out = Command::new("/usr/bin/codesign").args(["-d", "--verbose=4"]).arg(app).stdin(Stdio::null()).output()?;
+    ensure!(out.status.success(), "could not identify the installed build");
+    let identity = build_identity(&String::from_utf8_lossy(&out.stderr))?;
+    reset_for_build(&crate::settings::Settings::folder()?, &identity, |service| {
+        // Always scope the reset to our app and current user; never reset all apps.
+        let out = Command::new("/usr/bin/tccutil").args(["reset", service, BUNDLE_ID]).stdin(Stdio::null()).output()?;
+        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+        Ok(())
+    })
+}
+
+fn build_identity(description: &str) -> Result<String> {
+    ensure!(description.lines().any(|line| line == format!("Identifier={BUNDLE_ID}")), "unexpected app identifier; no permissions were reset");
+    let hash = description.lines().find_map(|line| line.strip_prefix("CDHash=")).context("the app has no code identity")?;
+    ensure!(hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "invalid code identity");
+    Ok(hash.to_ascii_lowercase())
+}
+
+fn reset_for_build(folder: &Path, identity: &str, mut reset: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let marker = folder.join("permissions-build");
+    match std::fs::read_to_string(&marker) {
+        Ok(previous) if previous == identity => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("could not read the permission reset record"),
+    }
+    // Record the attempt BEFORE revoking grants. A permission-triggered restart must
+    // never revoke the permission the user just granted, even after a partial failure.
+    let pending = folder.join("permissions-build.tmp");
+    std::fs::write(&pending, identity).context("could not record the permission reset")?;
+    std::fs::rename(&pending, &marker).context("could not save the permission reset record")?;
+    let mut failures = vec![];
+    for service in RESET_SERVICES {
+        if let Err(e) = reset(service) {
+            failures.push(format!("{service}: {e:#}"));
+        }
+    }
+    if !failures.is_empty() {
+        bail!("{}. Remove DeskPincer from the affected Privacy & Security lists and add it again. This reset will not repeat on restart.", failures.join("; "));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Access {
@@ -143,6 +197,62 @@ fn restart() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("deskpincer-permissions-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn replacing_a_build_resets_only_our_two_services_once() {
+        let dir = folder("replacement");
+        let mut services = vec![];
+        reset_for_build(&dir, "build-one", |s| { services.push(s.to_string()); Ok(()) }).unwrap();
+        assert_eq!(services, RESET_SERVICES);
+        reset_for_build(&dir, "build-one", |_| panic!("a restart must keep the new grants")).unwrap();
+        services.clear();
+        reset_for_build(&dir, "build-two", |s| { services.push(s.to_string()); Ok(()) }).unwrap();
+        assert_eq!(services, RESET_SERVICES);
+        reset_for_build(&dir, "build-two", |_| panic!("a normal relaunch must keep the grants")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_partial_reset_reports_failure_without_repeating_on_restart() {
+        let dir = folder("partial");
+        let mut services = vec![];
+        let error = reset_for_build(&dir, "build-one", |s| {
+            // The record must already exist if a reset restarts or kills the app.
+            assert_eq!(std::fs::read_to_string(dir.join("permissions-build")).unwrap(), "build-one");
+            services.push(s.to_string());
+            if s == "Accessibility" { bail!("not allowed") }
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(services, RESET_SERVICES);
+        assert!(error.to_string().contains("Accessibility: not allowed"));
+        reset_for_build(&dir, "build-one", |_| panic!("must not revoke grants again")).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_reset_if_its_record_cannot_be_written() {
+        let dir = folder("unwritable");
+        std::fs::create_dir(dir.join("permissions-build.tmp")).unwrap();
+        assert!(reset_for_build(&dir, "build-one", |_| panic!("must record first")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_valid_identity_for_our_app_is_accepted() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let description = format!("Executable=/Applications/DeskPincer.app/Contents/MacOS/deskpincer\nIdentifier={BUNDLE_ID}\nCDHash={hash}\nSignature=adhoc\n");
+        assert_eq!(build_identity(&description).unwrap(), hash);
+        assert!(build_identity(&description.replace(BUNDLE_ID, "another.app")).is_err());
+        assert!(build_identity(&description.replace(hash, "short")).is_err());
+        assert!(build_identity(&description.replace("CDHash=", "Other=")).is_err());
+    }
 
     const NONE: Access = Access { control: false, see: false };
     const CONTROL: Access = Access { control: true, see: false };

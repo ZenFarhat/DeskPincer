@@ -86,6 +86,17 @@ enum Action {
     WaitFor { text: String, ms: Option<u64> },
 }
 
+impl Action {
+    /// These actions already wait for the app. Avoid stacking another fixed delay on top.
+    fn settle_delay(&self, last: bool) -> Duration {
+        if matches!(self, Self::WaitFor { .. } | Self::Wait { ms: 250.. } | Self::OpenUrl { .. }) {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(if last { 250 } else { 60 })
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Step {
     #[serde(flatten)]
@@ -277,8 +288,9 @@ impl Desktop {
         let tree_of: Vec<El> = app.popups().into_iter().chain(window.clone()).collect();
         let reader = std::thread::spawn(move || {
             let (mut items, mut truncated) = (vec![], false);
+            let end = Instant::now() + Duration::from_millis(900);
             for w in tree_of {
-                let part = tree::read_window(&w, MAX_ITEMS.saturating_sub(items.len()), Duration::from_millis(900));
+                let part = tree::read_window(&w, MAX_ITEMS.saturating_sub(items.len()), end.saturating_duration_since(Instant::now()));
                 truncated |= part.truncated;
                 items.extend(part.items);
             }
@@ -354,7 +366,7 @@ impl Desktop {
     }
 
     /// Clears a mouse action, then makes sure the same thing is still under that point.
-    fn clear_mouse(&self, run: u64, seen: &Seen, at: Spot, risk: &Option<String>, judge: impl Fn(&Target) -> Verdict) -> Result<Point> {
+    fn clear_mouse(&self, run: u64, seen: &Seen, at: Spot, risk: &Option<String>, judge: impl Fn(&Target) -> Verdict) -> Result<(Point, Target)> {
         let p = self.locate(seen, at)?;
         let before = mouse_target(p)?;
         let mut verdict = judge(&before);
@@ -367,9 +379,9 @@ impl Desktop {
             if mouse_target(again)? != before {
                 bail!("The screen changed while waiting for the user. Look again.");
             }
-            return Ok(again);
+            return Ok((again, before));
         }
-        Ok(p)
+        Ok((p, before))
     }
 
     /// Waits until the user is done typing in our panel, so keys go to the right place.
@@ -423,11 +435,12 @@ impl Desktop {
                 }
                 self.ctl.emit(Event::Failed(e.to_string()));
                 failure = Some(format!("Step {} of {total} failed: {e}\nThe steps before it were done; the ones after it were not.", i + 1));
+                self.ctl.wait(run, Duration::from_millis(250));
                 break;
             }
-            self.ctl.wait(run, Duration::from_millis(60));
+            self.ctl.wait(run, step.action.settle_delay(i + 1 == total));
         }
-        if !self.ctl.wait(run, Duration::from_millis(250)) {
+        if !self.ctl.live(run) {
             bail!("The user stopped this.");
         }
         let mut content = vec![text(failure.unwrap_or_else(|| format!("Done: {total} of {total} steps.")))];
@@ -446,12 +459,12 @@ impl Desktop {
         };
         match &step.action {
             Action::Click { at, right, count, hold } => {
-                let p = self.clear_mouse(run, seen, *at, risk, guard::click)?;
+                let (p, target) = self.clear_mouse(run, seen, *at, risk, guard::click)?;
                 let mut flags = Mods::empty();
                 for m in hold {
                     flags |= input::modifier(m).ok_or_else(|| anyhow!("Unknown modifier {m:?}"))?;
                 }
-                let name = mouse_target(p).map(|t| tree::clip(&t.label, 40)).unwrap_or_default();
+                let name = tree::clip(&target.label, 40);
                 say(if name.is_empty() { "Clicking".into() } else { format!("Clicking “{name}”") });
                 self.with_mouse(run, p, || input::click(p, *right, count.unwrap_or(1), flags))
             }
@@ -460,7 +473,7 @@ impl Desktop {
                 self.with_mouse(run, p, || input::move_to(p))
             }
             Action::Fill { at, text } => {
-                let p = self.clear_mouse(run, seen, *at, &None, guard::click)?;
+                let (p, _) = self.clear_mouse(run, seen, *at, &None, guard::click)?;
                 self.with_mouse(run, p, || input::click(p, false, 1, Mods::empty()))?;
                 if !ctl.wait(run, Duration::from_millis(120)) {
                     bail!("Stopped.");
@@ -532,7 +545,7 @@ impl Desktop {
                 let to = self.locate(seen, Spot { element: *to_element, x: *to_x, y: *to_y })?;
                 let onto = mouse_target(to)?;
                 // Dropping something on the Trash is a delete.
-                let from = self.clear_mouse(run, seen, *at, risk, |t| match guard::click(&onto) {
+                let (from, _) = self.clear_mouse(run, seen, *at, risk, |t| match guard::click(&onto) {
                     Verdict::Go => guard::off_limits(t).map_or(Verdict::Go, Verdict::Refuse),
                     Verdict::Ask(_) => Verdict::Ask(format!("Drag onto “{}”", onto.label)),
                     refuse => refuse,
@@ -596,7 +609,7 @@ impl Desktop {
                     let window = apps::front()?.window();
                     if let Some(w) = window {
                         let titled = w.title().is_some_and(|t| t.to_lowercase().contains(&wanted));
-                        if titled || tree::read_window(&w, 1500, Duration::from_millis(1200)).items.iter().any(|i| i.text.to_lowercase().contains(&wanted)) {
+                        if titled || tree::contains_text(&w, &wanted, 1500, Duration::from_millis(1200).min(end.saturating_duration_since(Instant::now()))) {
                             return Ok(());
                         }
                     }
@@ -633,6 +646,19 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn batches_settle_once_and_explicit_readiness_needs_no_extra_sleep() {
+        let key = Action::Key { keys: "a".into(), times: None };
+        assert_eq!(key.settle_delay(false), Duration::from_millis(60));
+        assert_eq!(key.settle_delay(true), Duration::from_millis(250));
+        for action in [Action::WaitFor { text: "Ready".into(), ms: None }, Action::Wait { ms: 250 }, Action::OpenUrl { url: "https://example.com".into() }] {
+            assert_eq!(action.settle_delay(false), Duration::ZERO);
+            assert_eq!(action.settle_delay(true), Duration::ZERO);
+        }
+        // A zero-duration wait cannot bypass the time needed for the screen to render.
+        assert_eq!(Action::Wait { ms: 0 }.settle_delay(true), Duration::from_millis(250));
+    }
 
     #[test]
     fn steps_parse_as_documented() {

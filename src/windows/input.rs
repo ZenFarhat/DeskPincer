@@ -187,26 +187,22 @@ fn tap(vk: VIRTUAL_KEY) -> Result<()> {
     Ok(())
 }
 
-/// Types text of any script. Line breaks and tabs become real key presses.
-/// `go_on` is asked before every character, so a stop takes effect in the middle of a long text.
+/// Types text in short batches, checking for a stop before each batch or special key.
 pub fn type_text(text: &str, go_on: impl Fn() -> bool) -> Result<()> {
-    for c in text.replace("\r\n", "\n").chars() {
-        if !go_on() {
-            bail!("Stopped while typing.");
+    use crate::typing::{self, Part};
+    // Reuse the buffer; each UTF-16 unit needs a down and an up event.
+    let mut events = Vec::with_capacity(typing::MAX_UNITS * 2);
+    typing::type_text(text, go_on, |part| match part {
+        Part::Return => tap(VK_RETURN),
+        Part::Tab => tap(VK_TAB),
+        Part::Text(text) => {
+            events.clear();
+            events.extend(text.encode_utf16().flat_map(|u| [unicode(u, true), unicode(u, false)]));
+            post(&events)?;
+            ms(typing::BATCH_DELAY_MS);
+            Ok(())
         }
-        match c {
-            '\n' | '\r' => tap(VK_RETURN)?,
-            '\t' => tap(VK_TAB)?,
-            c => {
-                let mut buf = [0; 2];
-                let units = c.encode_utf16(&mut buf);
-                let events: Vec<INPUT> = units.iter().flat_map(|u| [unicode(*u, true), unicode(*u, false)]).collect();
-                post(&events)?;
-                ms(2);
-            }
-        }
-    }
-    Ok(())
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -39,7 +39,7 @@ DeskPincer itself runs on your computer, but the AI does not. To decide what to 
 
 ## Set up on macOS
 
-The quickest way is a prebuilt release. Download `DeskPincer-<version>-macos-arm64.zip` (for Apple silicon) from the [Releases page](https://github.com/ZenFarhat/DeskPincer/releases), unzip it and drag DeskPincer.app into Applications. macOS blocks it the first time, because releases are [not notarized by Apple](#macos-security-prompts):
+The quickest way is a prebuilt release. Download `DeskPincer-<version>-macos-arm64.zip` (for Apple silicon) from the [Releases page](https://github.com/zen-builds/DeskPincer/releases), unzip it and drag DeskPincer.app into Applications. macOS blocks it the first time, because releases are [not notarized by Apple](#macos-security-prompts):
 
 1. Open DeskPincer once and dismiss the warning.
 2. Open System Settings, go to Privacy & Security and scroll down to the message about DeskPincer.
@@ -83,7 +83,7 @@ To choose the moment yourself, set [`auto_update`](#settings) to `false`. If you
 
 ## Set up on Windows
 
-The quickest way is a prebuilt release. Download `DeskPincer-<version>-windows-x86_64.zip` from the [Releases page](https://github.com/ZenFarhat/DeskPincer/releases), unzip it and run `deskpincer.exe`. Windows may warn you the first time, because releases are not signed with a certificate it knows: click More info, then Run anyway. Releases before 0.2.1 have no Windows download.
+The quickest way is a prebuilt release. Download `DeskPincer-<version>-windows-x86_64.zip` from the [Releases page](https://github.com/zen-builds/DeskPincer/releases), unzip it and run `deskpincer.exe`. Windows may warn you the first time, because releases are not signed with a certificate it knows: click More info, then Run anyway. Releases before 0.2.1 have no Windows download.
 
 To build it yourself instead, you need:
 
@@ -248,7 +248,7 @@ To remove everything, delete the app and this folder. Voice models are in its `v
 
 ## Updates
 
-On macOS, DeskPincer keeps itself up to date from its [GitHub releases](https://github.com/ZenFarhat/DeskPincer/releases). It looks shortly after it starts and then every six hours, which tells GitHub your IP address but nothing about you or your work. Windows does not have this yet: download the new version, quit DeskPincer and replace the old `deskpincer.exe`.
+On macOS, DeskPincer keeps itself up to date from its [GitHub releases](https://github.com/zen-builds/DeskPincer/releases). It looks shortly after it starts and then every six hours, which tells GitHub your IP address but nothing about you or your work. Windows does not have this yet: download the new version, quit DeskPincer and replace the old `deskpincer.exe`.
 
 **Check for Updates** in the icon's menu looks right away, on both systems. On macOS it downloads what it finds, and the menu item then becomes **Restart to Update**. On Windows it opens the download page.
 
@@ -314,7 +314,7 @@ This needs a signing key, made once with OpenSSL 3 (`brew install openssl@3`; th
 ```sh
 (umask 077; openssl genpkey -algorithm ed25519 -out ~/deskpincer-update-key.pem)
 openssl pkey -in ~/deskpincer-update-key.pem -pubout -out scripts/update-public-key.pem
-gh secret set UPDATE_SIGNING_KEY --repo ZenFarhat/DeskPincer < ~/deskpincer-update-key.pem
+gh secret set UPDATE_SIGNING_KEY --repo zen-builds/DeskPincer < ~/deskpincer-update-key.pem
 ```
 
 Commit `scripts/update-public-key.pem`. Keep the private key somewhere safe, such as a password manager, and never in the repository. Installed apps trust only this key: if it is lost, they cannot update themselves any more, and if it leaks, someone else could write their updates.

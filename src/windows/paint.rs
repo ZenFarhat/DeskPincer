@@ -17,8 +17,36 @@ pub fn wide(s: &str) -> Vec<u16> {
 }
 
 pub fn font(pixels: f64, weight: i32) -> HFONT {
-    unsafe {
-        CreateFontW(-pixels.round() as i32, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, windows::core::w!("Segoe UI"))
+    styled_font(pixels, weight, false, false)
+}
+
+pub fn styled_font(pixels: f64, weight: i32, italic: bool, code: bool) -> HFONT {
+    let name = if code { windows::core::w!("Consolas") } else { windows::core::w!("Segoe UI") };
+    unsafe { CreateFontW(-pixels.round() as i32, 0, 0, 0, weight, italic as u32, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, name) }
+}
+
+/// Measures many short texts on one line, each with the spaces around it.
+pub struct Ruler(HDC);
+
+impl Ruler {
+    pub fn new() -> Ruler {
+        Ruler(unsafe { CreateCompatibleDC(None) })
+    }
+
+    pub fn size(&self, font: HFONT, text: &str) -> (i32, i32) {
+        let mut size = SIZE::default();
+        unsafe {
+            let old = SelectObject(self.0, font.into());
+            let _ = GetTextExtentPoint32W(self.0, &wide(text), &mut size);
+            SelectObject(self.0, old);
+        }
+        (size.cx, size.cy)
+    }
+}
+
+impl Drop for Ruler {
+    fn drop(&mut self) {
+        let _ = unsafe { DeleteDC(self.0) };
     }
 }
 

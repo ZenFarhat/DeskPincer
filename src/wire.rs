@@ -9,12 +9,19 @@ mod claude;
 mod codex;
 
 use crate::provider::Provider;
+use crate::usage::Report;
 use anyhow::Result;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const TOOLS: [&str; 3] = ["look", "act", "point"];
+
+/// How long a conversation may get before the provider sums it up. Every step reads all of it again, and
+/// some models would otherwise go on to a million tokens.
+fn longest(low: bool) -> u64 {
+    if low { 60_000 } else { 160_000 }
+}
 
 pub struct Setup {
     /// This app, which the provider starts as its MCP server.
@@ -26,6 +33,8 @@ pub struct Setup {
     /// None leaves the choice to the provider.
     pub model: Option<String>,
     pub effort: String,
+    /// See `Settings::low_tokens`.
+    pub low: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -40,6 +49,7 @@ pub enum Signal {
     Account(String),
     /// The models as ID and title, and the one in use.
     Models(Vec<(String, String)>, String),
+    Usage(Report),
     /// Worth telling the user, but the work goes on.
     Note(String),
     /// It cannot be used like this, such as when nobody is signed in.

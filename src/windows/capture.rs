@@ -6,9 +6,6 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Longest side of a full screenshot, in pixels: readable text without slow uploads.
-const MAX_SIDE: f64 = 1440.0;
-
 #[derive(Clone)]
 pub struct Shot {
     pub jpeg: Vec<u8>,
@@ -50,15 +47,15 @@ pub fn display(near: Point) -> Rect {
 }
 
 /// Scale and size in pixels of a picture of this area.
-fn fit(area: Rect, max_scale: f64) -> (f64, i32, i32) {
-    let scale = (MAX_SIDE / area.size.width.max(area.size.height)).min(max_scale);
+fn fit(area: Rect, max_scale: f64, side: f64) -> (f64, i32, i32) {
+    let scale = (side / area.size.width.max(area.size.height)).min(max_scale);
     (scale, (area.size.width * scale).round() as i32, (area.size.height * scale).round() as i32)
 }
 
 /// What a full screenshot of the display that contains `near` would cover, without taking one.
-pub fn measure(near: Point) -> Result<Shot> {
+pub fn measure(near: Point, side: f64) -> Result<Shot> {
     let area = display(near);
-    let (_, width, height) = fit(area, 1.0);
+    let (_, width, height) = fit(area, 1.0, side);
     if width < 1 || height < 1 {
         bail!("No display found.");
     }
@@ -66,10 +63,10 @@ pub fn measure(near: Point) -> Result<Shot> {
 }
 
 /// Captures the display that contains `near`, or only `region` of it (screen pixels).
-pub fn capture(near: Point, region: Option<Rect>) -> Result<Shot> {
+pub fn capture(near: Point, region: Option<Rect>, side: f64) -> Result<Shot> {
     let area = region.unwrap_or_else(|| display(near));
     let max_scale = if region.is_some() { 2.0 } else { 1.0 };
-    let (scale, width, height) = fit(area, max_scale);
+    let (scale, width, height) = fit(area, max_scale, side);
     if width < 1 || height < 1 {
         bail!("That area is too small to capture.");
     }
@@ -145,7 +142,7 @@ mod tests {
 
     #[test]
     fn captures_the_right_size() {
-        let shot = capture(Point::new(0.0, 0.0), None).unwrap();
-        assert!(shot.width.max(shot.height) <= 1440 && shot.jpeg.starts_with(&[0xFF, 0xD8]));
+        let shot = capture(Point::new(0.0, 0.0), None, 1200.0).unwrap();
+        assert!(shot.width.max(shot.height) <= 1200 && shot.jpeg.starts_with(&[0xFF, 0xD8]));
     }
 }

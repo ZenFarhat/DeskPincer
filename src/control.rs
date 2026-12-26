@@ -2,6 +2,7 @@
 
 use crate::geom::Rect;
 use crate::provider::Provider;
+use crate::usage::Usage;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,7 @@ pub enum Event {
     Providers(Vec<(Provider, bool)>, Provider),
     /// The provider's models as ID and title, and the one in use.
     Models(Vec<(String, String)>, String),
+    Usage(Usage),
 }
 
 pub struct Control {
@@ -55,8 +57,12 @@ pub struct Control {
     pub takeover: AtomicBool,
     /// The user chose not to be asked before risky actions, see `trust.rs`.
     pub allow_all: AtomicBool,
+    /// See `Settings::low_tokens`.
+    pub low_tokens: AtomicBool,
     pub panel_has_keyboard: AtomicBool,
     pub panel_frame: Mutex<Option<Rect>>,
+    /// Counts the questions, to tell one from the next.
+    question: AtomicU64,
     /// Counts the events that show progress, to notice when there is none.
     progress: AtomicU64,
     stopped: Mutex<Option<Instant>>,
@@ -76,6 +82,8 @@ impl Control {
             interrupted: AtomicBool::new(false),
             takeover: AtomicBool::new(false),
             allow_all: AtomicBool::new(false),
+            low_tokens: AtomicBool::new(false),
+            question: AtomicU64::new(0),
             panel_has_keyboard: AtomicBool::new(false),
             panel_frame: Mutex::new(None),
             progress: AtomicU64::new(0),
@@ -86,7 +94,7 @@ impl Control {
     }
 
     pub fn emit(&self, e: Event) {
-        if !matches!(e, Event::Account(_) | Event::Providers(..) | Event::Models(..)) {
+        if !matches!(e, Event::Account(_) | Event::Providers(..) | Event::Models(..) | Event::Usage(_)) {
             self.progress.fetch_add(1, SeqCst);
         }
         (self.sink)(e)
@@ -170,6 +178,7 @@ impl Control {
             *self.answer.lock().unwrap() = None;
             return false;
         }
+        self.question.fetch_add(1, SeqCst);
         self.confirming.store(true, SeqCst);
         self.emit(Event::Confirm(question.into()));
         let yes = rx.recv_timeout(patience).unwrap_or(false);
@@ -177,6 +186,11 @@ impl Control {
         self.confirming.store(false, SeqCst);
         self.emit(Event::ConfirmClosed);
         yes
+    }
+
+    /// The question that waits for an answer right now.
+    pub fn asking(&self) -> Option<u64> {
+        self.confirming.load(SeqCst).then(|| self.question.load(SeqCst))
     }
 
     pub fn answer(&self, yes: bool) {

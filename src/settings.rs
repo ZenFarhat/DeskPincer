@@ -16,6 +16,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, String>,
     pub effort: String,
+    /// Uses fewer tokens where it can, at the price of some detail.
+    pub low_tokens: bool,
     pub hotkey: String,
     /// Whether moving the mouse, clicking or typing stops the agent. Esc always does.
     pub takeover: bool,
@@ -48,6 +50,7 @@ impl Default for Settings {
             model: "sonnet".into(),
             models: BTreeMap::new(),
             effort: "medium".into(),
+            low_tokens: false,
             hotkey: "ctrl+alt+Space".into(),
             takeover: false,
             auto_update: true,
@@ -133,8 +136,10 @@ mod tests {
         std::fs::write(dir.join("settings.json"), r#"{"model": "opus"}"#).unwrap();
         let (settings, note) = Settings::load_from(&dir);
         assert!(settings.model == "opus" && settings.effort == "medium" && settings.auto_update && note.is_none());
-        std::fs::write(dir.join("settings.json"), r#"{"auto_update": false}"#).unwrap();
-        assert!(!Settings::load_from(&dir).0.auto_update);
+        assert!(!settings.low_tokens);
+        std::fs::write(dir.join("settings.json"), r#"{"auto_update": false, "low_tokens": true}"#).unwrap();
+        let settings = Settings::load_from(&dir).0;
+        assert!(!settings.auto_update && settings.low_tokens);
         let broken = r#"{"model": "opus",}"#;
         std::fs::write(dir.join("settings.json"), broken).unwrap();
         let (settings, note) = Settings::load_from(&dir);

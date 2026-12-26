@@ -27,7 +27,7 @@ DeskPincer itself runs on your computer, but the AI does not. To decide what to 
 | Settings and voice models                                                                                                    | Local, in the [settings folder](#settings)                                                                                                                                                 |
 | Your login                                                                                                                   | Handled by the provider's program. DeskPincer never sees it                                                                                                                                |
 
-**When it is sent.** Only while it works on something you asked for: each time it looks at the screen, and after each set of actions. DeskPincer takes no screenshots while it is idle. With the microphone on, though, anything it hears counts as a request and starts work.
+**When it is sent.** Only while it works on something you asked for: each time it looks at the screen, and after each set of actions. After actions it sends what changed in the window's text, and a screenshot only if that text says too little or the AI asks for one. DeskPincer takes no screenshots while it is idle. With the microphone on, though, anything it hears counts as a request and starts work.
 
 **What is left out.** DeskPincer's own windows are not in the screenshots, and the content of password fields is not in the window text. Anything else you can see, the AI can see, so close what you do not want to share.
 
@@ -68,6 +68,10 @@ Then allow DeskPincer in System Settings › Privacy & Security. It notices by i
 | Microphone       | Only for voice. macOS asks the first time you use it |
 
 DeskPincer [updates itself](#updates). To update a copy you built, quit DeskPincer, delete the old copy in Applications and run the three commands again.
+
+If something is missing, the panel has a button for each page in System Settings. It asks macOS to list DeskPincer before it opens the page.
+
+**DeskPincer is not in the list?** Click + under the list and choose DeskPincer in Applications, or click **Reveal in Finder** in the panel and drag it into the list. If System Settings was already open, quit it and open it again. Keep only one copy of the app: others, such as `dist/DeskPincer.app` from a build or one in the Trash, have the same name and ID and can confuse macOS.
 
 ### macOS security prompts
 
@@ -114,15 +118,67 @@ If you correct Claude Code or Codex while it works, it takes that in as it goes.
 
 **If it seems slow.** The panel says "Thinking" while it waits for the provider, and "Still thinking" after ten seconds without progress. Most steps take a few seconds, but writing a long text or a busy provider can take half a minute or more. Press Esc to stop. For quicker steps, choose a lighter model in the menu or set [`effort`](#settings) to `"low"`.
 
+## Usage and tokens
+
+The line at the bottom of the panel shows how much you have used. Click it for the same numbers with an explanation, and click it again to go back.
+
+| Number                 | What it means                                                                                                                                                                                                  |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Plan used              | How much of your plan's limits is gone, such as the 5-hour and the weekly one. It covers your whole account, so other apps on the same plan count too                                                          |
+| Context full           | How much of the model's memory the conversation fills. Shown in the line only if the provider does not report plan limits. It says nothing about your plan                                                      |
+| Tokens: task, session  | New input plus output. A task runs from your message until the reply; a session is the conversation, until New Conversation, another provider or model, or a restart                                           |
+| Read again from cache  | Only in the explanation. Every step reads the conversation again, mostly from the provider's cache, which usually costs much less than new input                                                               |
+
+DeskPincer shows only what the provider reports, and says so when something is missing:
+
+| Provider                          | Plan limits | Context                          | Tokens |
+| --------------------------------- | ----------- | -------------------------------- | ------ |
+| Claude Code                       | Yes         | Yes                              | Yes    |
+| Codex                             | Yes         | Yes                              | Yes    |
+| Gemini CLI, Copilot CLI, OpenCode | No          | If the installed version sends it | No     |
+
+**Low Token Usage** in the icon's menu, or [`low_tokens`](#settings), uses fewer still: low effort, smaller and rarer screenshots, shorter lists and shorter replies. It can miss detail in complex work. Switching it starts a new conversation.
+
+In both modes, the provider sums up a long conversation earlier than it would by itself: at about 160,000 tokens, or 60,000 with low usage. This applies to Claude Code and Codex.
+
+### Measuring token use
+
+Averages of 18 runs for each column: six tasks, three times each, with Claude Code 2.1.358 and Sonnet on a pretend desktop, December 2026.
+
+|                                       | 0.4.1  | Now           | Low Token Usage |
+| ------------------------------------- | ------ | ------------- | --------------- |
+| Right results                         | 18/18  | 18/18         | 18/18           |
+| New input tokens                      | 6,028  | 2,611 (−57%)  | 1,975 (−67%)    |
+| Output tokens                         | 366    | 419 (+14%)    | 367 (0%)        |
+| New input and output                  | 6,394  | 3,030 (−53%)  | 2,342 (−63%)    |
+| Read again from cache                 | 28,144 | 18,539 (−34%) | 16,712 (−41%)   |
+| Tool calls                            | 3.1    | 3.4           | 3.4             |
+| Screenshots                           | 2.8    | 1.3           | 0.7             |
+| Cost at API prices, *estimated*       | $0.031 | $0.017 (−46%) | $0.013 (−57%)   |
+
+The tokens are what the provider reported and the calls, screenshots and results were counted. Only the cost is an estimate, made by Claude Code. The tasks are short, and real apps and longer work will differ.
+
+To repeat it, which uses real tokens but does not touch your screen:
+
+```sh
+cargo build
+DESKPINCER_TEST_BRIDGE=$PWD/target/debug/deskpincer DESKPINCER_BENCH_ROUNDS=3 cargo test measure -- --ignored --nocapture
+```
+
+`DESKPINCER_TEST_PROVIDER=codex` measures Codex, `DESKPINCER_BENCH_TASK="settings"` runs one task, and `DESKPINCER_BENCH_LOG=file.jsonl` keeps every run. The tasks, and what 0.4.1 sent, are in `src/bench/`. `cargo test bench` compares the size of what is sent without using any tokens.
+
 ## Use
 
 |                                              | macOS                                            | Windows                                                  |
 | -------------------------------------------- | ------------------------------------------------ | -------------------------------------------------------- |
 | Open or hide the panel                       | Control-Option-Space                             | Ctrl+Alt+Space                                           |
 | Turn the microphone on or off                | Control-Option-V, or the microphone in the panel | Ctrl+Alt+V, or the microphone in the panel               |
+| Send, or start a new line                    | Return, or Shift-Return                          | Enter, or Shift+Enter                                    |
 | Stop the work                                | Esc, or Stop                                     | Esc, or Stop                                             |
 | Change model, start a new conversation, quit | Menu bar icon                                    | Right-click the tray icon                                |
 | See the conversation so far                  | The arrow in the panel. Select text to copy it   | The arrow in the panel. Right-click a message to copy it |
+
+Replies can have headings, lists, code and links. Only web and mail links can be clicked. If a link's text names another address, the real one is shown after it. HTML stays plain text, and pictures are not loaded.
 
 An amber edge around the screen means it has the mouse. You share one pointer, so moving the mouse can knock a click off target, but does not stop the work unless you turn on [`takeover`](#settings).
 
@@ -155,7 +211,7 @@ These rules are in the app (`src/guard.rs`), not only in the AI's instructions:
 - **It stays out of** password fields, password managers, system permission prompts, and privacy and security settings.
 - **The AI gets three tools**: `look`, `act` and `point`. It has no shell and cannot change files directly. Codex can still read the instructions of skills you installed for it.
 
-**Dangerously Allow All Actions** in the icon's menu turns off the questions, after a warning you have to agree to. DeskPincer then sends, buys, deletes and runs things without asking, so a mistake or a misleading web page can do real harm. It still stays out of everything in the second point above, and Esc still stops it. The text field says so while it is on. It is never saved: it ends when you turn it off, or when DeskPincer quits or restarts, also for an update. You cannot turn it on while the AI is working, so that it cannot do it for you.
+**Dangerously Allow All Actions** in the icon's menu, or **Dangerously allow all…** next to **Allow once** when it asks, turns off the questions, after a warning you have to agree to. DeskPincer then sends, buys, deletes and runs things without asking, so a mistake or a misleading web page can do real harm. It still stays out of everything in the second point above, and Esc still stops it. The panel says so while it is on, with a button to turn it off. It is never saved: it ends when you turn it off, or when DeskPincer quits or restarts, also for an update. You cannot turn it on while the AI is working, so that it cannot do it for you. While DeskPincer waits for your answer to a question, the AI is held still, so then you can.
 
 These rules are a safety net, not a guarantee. They go by the names on screen, so an unlabelled button can slip through, and web pages and emails can contain text written to mislead an AI. Keep an eye on it around money, private messages and anything you cannot undo.
 
@@ -174,6 +230,7 @@ The file appears once you choose a provider or model in the menu; you can also c
 | `model`          | `"sonnet"`         | For Claude Code: `"sonnet"`, `"opus"` or `"haiku"`. Also in the menu              |
 | `models`         |                    | For the others, such as `{"codex": "gpt-6-astra"}`. Also in the menu              |
 | `effort`         | `"medium"`         | `"low"` is quicker, `"high"` makes fewer mistakes. Claude Code and Codex only     |
+| `low_tokens`     | `false`            | `true` uses [fewer tokens](#usage-and-tokens). Also in the menu                   |
 | `hotkey`         | `"ctrl+alt+Space"` | Opens or hides the panel                                                          |
 | `takeover`       | `false`            | `true` stops the work whenever you move the mouse, click or type                  |
 | `auto_update`    | `true`             | `false` stops DeskPincer from [updating itself](#updates)                         |
@@ -226,6 +283,9 @@ Contributions are welcome. The `master` branch is protected, so changes go in th
 | `mcp.rs`             | Offers the tools to the provider, and only to the copy it started                                                                                                                                                                                                                                             |
 | `desktop.rs`         | The three tools                                                                                                                                                                                                                                                                                               |
 | `tree.rs`            | Turns a window into the text list the AI reads                                                                                                                                                                                                                                                                |
+| `scene.rs`           | Words that list for the AI, and later only what changed |
+| `usage.rs`           | The usage that providers report, and how the panel words it |
+| `markdown.rs`        | Reads the Markdown in replies, and lays it out on Windows |
 | `voice.rs`           | Turns speech into text                                                                                                                                                                                                                                                                                        |
 | `talk.rs`            | What the panel does with the microphone                                                                                                                                                                                                                                                                       |
 | `history.rs`         | The conversation so far                                                                                                                                                                                                                                                                                       |

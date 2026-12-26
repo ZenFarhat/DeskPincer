@@ -5,10 +5,15 @@ use super::{ax, capture, update as system};
 use crate::control::Event;
 use crate::ui::{on_ui, post};
 use crate::update::GRANTED;
+use core_foundation::base::TCFType;
+use core_foundation::url::{CFURL, CFURLRef};
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSArray, NSString, NSURL};
 use anyhow::{bail, ensure, Context, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 const OFTEN: Duration = Duration::from_secs(1);
@@ -69,6 +74,98 @@ fn reset_for_build(folder: &Path, identity: &str, mut reset: impl FnMut(&str) ->
     Ok(())
 }
 
+/// A page in System Settings › Privacy & Security.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pane {
+    Control,
+    See,
+    Microphone,
+}
+
+pub const PANES: [Pane; 3] = [Pane::Control, Pane::See, Pane::Microphone];
+
+impl Pane {
+    pub fn button(self) -> &'static str {
+        match self {
+            Pane::Control => "Open Accessibility Settings",
+            Pane::See => "Open Screen Recording Settings",
+            Pane::Microphone => "Open Microphone Settings",
+        }
+    }
+
+    fn url(self) -> String {
+        let page = match self {
+            Pane::Control => "Privacy_Accessibility",
+            // macOS 15 and later call this page Screen & System Audio Recording.
+            Pane::See => "Privacy_ScreenCapture",
+            Pane::Microphone => "Privacy_Microphone",
+        };
+        format!("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?{page}")
+    }
+
+    /// Asks macOS for the permission, so that it lists the app on this page. Can take a moment.
+    fn register(self) {
+        match self {
+            Pane::Control => ax::request_trust(),
+            Pane::See => {
+                capture::request_access();
+                if !capture::allowed() {
+                    capture::knock();
+                }
+            }
+            // The microphone is asked for when it is first used, and is listed since then.
+            Pane::Microphone => {}
+        }
+    }
+
+    /// Opens the page, once the app is on it.
+    pub fn open(self) {
+        std::thread::spawn(move || {
+            introduce();
+            self.register();
+            on_ui(move |_| {
+                if let Some(url) = NSURL::URLWithString(&NSString::from_str(&self.url())) {
+                    NSWorkspace::sharedWorkspace().openURL(&url);
+                }
+            });
+        });
+    }
+}
+
+/// Tells macOS which copy of the app the name stands for. Updates and builds leave others behind that are
+/// gone since or in the Trash, and System Settings looks the app up by its bundle ID.
+fn introduce() {
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn LSRegisterURL(url: CFURLRef, update: u8) -> i32;
+    }
+    static DONE: Once = Once::new();
+    DONE.call_once(|| {
+        let Some(url) = system::installed().ok().and_then(|app| CFURL::from_path(app, true)) else { return };
+        let status = unsafe { LSRegisterURL(url.as_concrete_TypeRef(), 1) };
+        if status != 0 {
+            eprintln!("deskpincer: could not register the app (error {status})");
+        }
+    });
+}
+
+/// Shows the app in Finder, from where it can be dragged into a list in System Settings.
+pub fn reveal() {
+    let app = system::installed().or_else(|_| Ok::<_, anyhow::Error>(std::env::current_exe()?));
+    if let Ok(app) = app {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&app.to_string_lossy()));
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+    }
+}
+
+/// Asks for everything that is missing.
+pub fn ask(access: Access) {
+    std::thread::spawn(move || {
+        introduce();
+        access.missing().into_iter().for_each(Pane::register);
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Access {
     pub control: bool,
@@ -102,13 +199,24 @@ impl Access {
         self.control && self.see
     }
 
+    pub fn missing(&self) -> Vec<Pane> {
+        [(self.control, Pane::Control), (self.see, Pane::See)].into_iter().filter(|(on, _)| !on).map(|(_, p)| p).collect()
+    }
+
     pub fn request(&self) -> String {
         let missing = match (self.control, self.see) {
             (false, false) => "Accessibility (to click and type) and Screen Recording (to see)",
             (false, true) => "Accessibility (to click and type)",
             _ => "Screen Recording (to see)",
         };
-        format!("DeskPincer needs {missing}. Turn it on in System Settings › Privacy & Security. DeskPincer notices by itself and restarts if it has to.")
+        // A fresh download runs from a temporary copy, and what is granted to that is soon worth nothing.
+        if std::env::current_exe().is_ok_and(|e| e.to_string_lossy().contains("/AppTranslocation/")) {
+            return "Quit DeskPincer, move it to the Applications folder and open it from there. Until then macOS runs it from a temporary copy, which cannot keep its permissions.".into();
+        }
+        format!(
+            "DeskPincer needs {missing}. Open the page below and turn on DeskPincer. It notices by itself and restarts if it has to.\n\n\
+            Not in the list? Click + under it and choose DeskPincer in Applications, or drag it there from Finder."
+        )
     }
 }
 
@@ -172,7 +280,11 @@ pub fn watch(here: Access) {
             let Ok(afresh) = Access::afresh() else { continue };
             match watch.judge(Access::here(), afresh) {
                 Next::Wait => {}
-                Next::Tell => post(Event::Problem(afresh.request())),
+                Next::Tell => {
+                    // The first request may have been lost behind the other one's dialog.
+                    ask(afresh);
+                    on_ui(move |ui| ui.ask_access(afresh));
+                }
                 Next::Ready => {
                     WATCHING.store(false, SeqCst);
                     return post(Event::Problem("DeskPincer is ready. What should I do?".into()));
@@ -289,6 +401,17 @@ mod tests {
     fn no_restart_if_it_works_already() {
         let see = Access { control: false, see: true };
         assert_eq!(Watch::new(see, false).judge(ALL, ALL), Next::Ready);
+    }
+
+    #[test]
+    fn every_missing_permission_has_its_page() {
+        assert_eq!(NONE.missing(), [Pane::Control, Pane::See]);
+        assert_eq!(CONTROL.missing(), [Pane::See]);
+        assert!(ALL.missing().is_empty());
+        for (pane, page) in [(Pane::Control, "Privacy_Accessibility"), (Pane::See, "Privacy_ScreenCapture"), (Pane::Microphone, "Privacy_Microphone")] {
+            assert!(pane.url().starts_with("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?") && pane.url().ends_with(page));
+        }
+        assert!(CONTROL.request().contains("Screen Recording") && CONTROL.request().contains("Click +"));
     }
 
     #[test]

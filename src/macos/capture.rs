@@ -12,9 +12,6 @@ use objc2_screen_capture_kit::*;
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// Longest side of a full screenshot, in pixels: readable text without slow uploads.
-const MAX_SIDE: f64 = 1440.0;
-
 #[derive(Clone)]
 pub struct Shot {
     pub jpeg: Vec<u8>,
@@ -56,6 +53,16 @@ pub fn request_access() {
     core_graphics::access::ScreenCaptureAccess.request();
 }
 
+/// Tries to use the permission, which makes macOS notice the app. `request_access` alone can return at
+/// once without asking or listing anything. Waits a moment for the answer, which is no if it is not on yet.
+pub fn knock() {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(content().is_ok());
+    });
+    let _ = rx.recv_timeout(Duration::from_millis(1500));
+}
+
 fn content() -> Result<Retained<SCShareableContent>> {
     let (tx, rx) = mpsc::channel();
     let done = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
@@ -71,23 +78,23 @@ fn describe(error: *mut NSError) -> String {
     unsafe { error.as_ref() }.map(|e| e.localizedDescription().to_string()).unwrap_or_else(|| "unknown error".into())
 }
 
-/// Size in pixels of a picture of this area.
-fn fit(area: CGRect, max_scale: f64) -> (usize, usize) {
-    let scale = (MAX_SIDE / area.size.width.max(area.size.height)).min(max_scale);
+/// Size in pixels of a picture of this area whose longest side is at most `side`.
+fn fit(area: CGRect, max_scale: f64, side: f64) -> (usize, usize) {
+    let scale = (side / area.size.width.max(area.size.height)).min(max_scale);
     ((area.size.width * scale).round() as usize, (area.size.height * scale).round() as usize)
 }
 
 /// What a full screenshot of the display that contains `near` would cover, without taking one.
-pub fn measure(near: CGPoint) -> Result<Shot> {
+pub fn measure(near: CGPoint, side: f64) -> Result<Shot> {
     let displays = CGDisplay::active_displays().map_err(|e| anyhow!("Could not list the displays ({e})"))?;
     let areas: Vec<CGRect> = displays.into_iter().map(|id| CGDisplay::new(id).bounds()).collect();
     let area = *areas.iter().find(|a| a.contains(&near)).or(areas.first()).ok_or_else(|| anyhow!("No display found"))?;
-    let (width, height) = fit(area, 1.0);
+    let (width, height) = fit(area, 1.0, side);
     Ok(Shot { jpeg: vec![], width, height, area })
 }
 
 /// Captures the display that contains `near`, or only `region` of it (global points).
-pub fn capture(near: CGPoint, region: Option<CGRect>) -> Result<Shot> {
+pub fn capture(near: CGPoint, region: Option<CGRect>, side: f64) -> Result<Shot> {
     let content = content()?;
     unsafe {
         let displays = content.displays();
@@ -121,7 +128,7 @@ pub fn capture(near: CGPoint, region: Option<CGRect>) -> Result<Shot> {
             area = r;
             max_scale = 2.0;
         }
-        let (width, height) = fit(area, max_scale);
+        let (width, height) = fit(area, max_scale, side);
         config.setWidth(width);
         config.setHeight(height);
         config.setShowsCursor(true);

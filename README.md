@@ -145,7 +145,7 @@ In both modes, the provider sums up a long conversation earlier than it would by
 
 Averages of 18 runs for each column: six tasks, three times each, with Claude Code 2.1.358 and Sonnet on a pretend desktop, December 2026.
 
-|                                       | 0.4.1  | Now           | Low Token Usage |
+|                                       | 0.4.1  | 0.5.0         | Low Token Usage |
 | ------------------------------------- | ------ | ------------- | --------------- |
 | Right results                         | 18/18  | 18/18         | 18/18           |
 | New input tokens                      | 6,028  | 2,611 (−57%)  | 1,975 (−67%)    |

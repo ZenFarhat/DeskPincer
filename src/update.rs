@@ -20,7 +20,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-const REPOSITORY: &str = "ZenFarhat/DeskPincer";
+const REPOSITORY: &str = "zen-builds/DeskPincer";
 const PUBLIC_KEY: &str = include_str!("../scripts/update-public-key.pem");
 
 /// Leaves the start of the app alone, and an update that is just being finished.

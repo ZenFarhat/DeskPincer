@@ -215,6 +215,11 @@ impl El {
         }
     }
 
+    /// Only fetch children after the tree reader has checked visibility and its budget.
+    pub fn tree_children(&self, role: &str) -> Vec<El> {
+        if matches!(role, "AXStaticText" | "AXImage") { vec![] } else { self.children() }
+    }
+
     /// The innermost element here that holds the point, for windows that something else covers.
     pub fn descend(self, p: Point) -> El {
         let mut cur = self;
@@ -285,7 +290,7 @@ impl El {
             focused: self.flag(UIA_HasKeyboardFocusPropertyId),
             selected: self.flag(UIA_SelectionItemIsSelectedPropertyId),
             hidden: sized && self.flag(UIA_IsOffscreenPropertyId),
-            children: if matches!(role, "AXStaticText" | "AXImage") { vec![] } else { self.children() },
+            children: None,
         })
     }
 }

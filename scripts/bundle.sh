@@ -1,6 +1,6 @@
 #!/bin/zsh
-# Builds dist/DeskPincer.app. Signing with a stable identity lets macOS remember the
-# permissions you granted across rebuilds; an ad-hoc signature would lose them every time.
+# Builds dist/DeskPincer.app, using a signing identity when available.
+# The app resets its desktop permissions once on the first launch of each new build.
 set -euo pipefail
 cd "${0:A:h}/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

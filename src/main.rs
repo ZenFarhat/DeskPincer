@@ -13,6 +13,7 @@ mod talk;
 mod takeover;
 mod tree;
 mod trust;
+mod typing;
 mod update;
 mod voice;
 mod wire;
@@ -106,6 +107,10 @@ fn app(opening: update::Opening) -> anyhow::Result<()> {
         ui::show_running();
         return Ok(());
     }
+    // Before hooks or permission prompts cache the old build's grants. Only the bundled
+    // GUI app does this, never helpers, CLI tools, or a second running copy.
+    #[cfg(target_os = "macos")]
+    let permission_note = platform::permissions::prepare_build().err().map(|e| format!("Could not reset DeskPincer's permissions after this update: {e:#}"));
     let agent = agent::Agent::new(ctl.clone(), settings.clone(), socket.clone());
     let desk = Arc::new(desktop::Desktop::new(ctl.clone()));
     mcp::serve(&socket, desk, agent.pid.clone())?;
@@ -120,6 +125,8 @@ fn app(opening: update::Opening) -> anyhow::Result<()> {
         key.and_then(|k| hotkeys.register(k).map(|_| k.id()).map_err(|e| e.to_string())).map_err(|e| format!("The shortcut {wanted} is not available ({e})."))
     };
     let mut notes: Vec<String> = settings_note.into_iter().collect();
+    #[cfg(target_os = "macos")]
+    notes.extend(permission_note);
     let wanted = settings.lock().unwrap().clone();
     if let Err(e) = register(&wanted.hotkey) {
         notes.push(format!("{e} Click the DeskPincer icon instead."));

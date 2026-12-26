@@ -37,6 +37,10 @@ pub struct Item<E = El> {
     pub frame: Rect,
     /// Text for the model, without its id or position.
     pub text: String,
+    /// The part of the text that stays when the value or state changes.
+    pub key: String,
+    /// The text says more than what kind of thing it is.
+    pub named: bool,
     /// False for plain text, which is listed for reading only.
     pub control: bool,
 }
@@ -141,10 +145,13 @@ fn walk<E: Element>(window: &E, max_items: usize, budget: Duration, mut visit: i
                 if !label.is_empty() {
                     text += &format!(" \"{label}\"");
                 }
+                let key = text.clone();
+                let mut named = !label.is_empty();
                 if node.secure {
                     text += " (password)";
                 } else if !node.value.is_empty() && node.value != node.label {
                     text += &format!(" ={:?}", clip(&node.value, 200));
+                    named = true;
                 }
                 for (on, word) in [(node.focused, "focused"), (node.selected, "selected"), (!node.enabled, "disabled")] {
                     if on {
@@ -153,13 +160,13 @@ fn walk<E: Element>(window: &E, max_items: usize, budget: Duration, mut visit: i
                 }
                 owner = label;
                 count += 1;
-                if visit(Item { el: el.clone(), frame, text, control: true }) { return false; }
+                if visit(Item { el: el.clone(), frame, text, key, named, control: true }) { return false; }
             } else if matches!(node.role.as_str(), "AXStaticText" | "AXHeading") {
                 let words = clip(if node.value.is_empty() { &node.label } else { &node.value }, 240);
                 // Skip text that only repeats the name of the button it sits in.
                 if !words.is_empty() && !owner.contains(&words) {
                     count += 1;
-                    if visit(Item { el: el.clone(), frame, text: words, control: false }) { return false; }
+                    if visit(Item { el: el.clone(), frame, key: words.clone(), text: words, named: true, control: false }) { return false; }
                 }
             }
         }

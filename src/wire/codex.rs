@@ -1,7 +1,8 @@
 //! OpenAI's Codex, through its app server: JSON-RPC with threads and turns.
 
-use super::{foreign, text_of, Setup, Signal, Wire, TOOLS};
+use super::{foreign, longest, text_of, Setup, Signal, Wire, TOOLS};
 use crate::provider::Provider;
+use crate::usage::{Limit, Report, Tokens};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::Command;
@@ -37,6 +38,8 @@ pub struct Codex {
     starting: usize,
     /// Interrupt as soon as we know what the turn is called.
     stop: bool,
+    /// The plan's limits as last reported.
+    windows: [Value; 2],
 }
 
 pub fn prepare(command: &mut Command, setup: Setup) -> Codex {
@@ -54,7 +57,7 @@ pub fn prepare(command: &mut Command, setup: Setup) -> Codex {
     for line in CONFIG {
         command.args(["-c", line]);
     }
-    Codex { setup, next: 0, asked: HashMap::new(), models: vec![], thread: None, turn: None, early: vec![], starting: 0, stop: false }
+    Codex { setup, next: 0, asked: HashMap::new(), models: vec![], thread: None, turn: None, early: vec![], starting: 0, stop: false, windows: [Value::Null, Value::Null] }
 }
 
 impl Codex {
@@ -103,6 +106,7 @@ impl Codex {
         for name in config["mcp_servers"].as_object().into_iter().flat_map(|s| s.keys()).filter(|n| *n != "desk") {
             ours[format!("mcp_servers.{name}.enabled")] = json!(false);
         }
+        ours["model_auto_compact_token_limit"] = json!(longest(self.setup.low));
         let mut params = json!({
             "cwd": text_of(&self.setup.folder),
             "ephemeral": true,
@@ -124,7 +128,7 @@ impl Codex {
         let error = m["error"]["message"].as_str().map(plain);
         match (method, error) {
             ("initialize", None) => {
-                vec![Signal::Send(json!({"method": "initialized"})), self.ask("account/read", json!({})), self.ask("model/list", json!({})), self.ask("config/read", json!({}))]
+                vec![Signal::Send(json!({"method": "initialized"})), self.ask("account/read", json!({})), self.ask("account/rateLimits/read", json!({})), self.ask("model/list", json!({})), self.ask("config/read", json!({}))]
             }
             ("account/read", None) => {
                 let account = &result["account"];
@@ -143,7 +147,8 @@ impl Codex {
                 if self.thread.is_some() { vec![self.offer()] } else { vec![] }
             }
             // Without the model list we can still work. Without the config we would not know what to switch off.
-            ("model/list" | "account/read", Some(_)) => vec![],
+            ("model/list" | "account/read" | "account/rateLimits/read", Some(_)) => vec![],
+            ("account/rateLimits/read", None) => self.limits(&result["rateLimits"]),
             ("config/read", None) => vec![self.open_thread(&result["config"])],
             ("thread/start", None) => {
                 self.thread = result["thread"]["id"].as_str().map(Into::into);
@@ -170,6 +175,30 @@ impl Codex {
             (_, Some(e)) => vec![Signal::Fatal(format!("Codex could not start: {e}"))],
             _ => vec![],
         }
+    }
+
+    /// Updates name only what changed, and can be about a limit of another product.
+    fn limits(&mut self, now: &Value) -> Vec<Signal> {
+        let id = now["limitId"].as_str().unwrap_or("codex");
+        if id != "codex" {
+            return vec![];
+        }
+        for (old, key) in self.windows.iter_mut().zip(["primary", "secondary"]) {
+            if now[key].is_object() {
+                *old = now[key].clone();
+            }
+        }
+        let list: Vec<_> = self.windows.iter().filter_map(|w| {
+            let name = match w["windowDurationMins"].as_u64() {
+                Some(10_080) => "Weekly".into(),
+                Some(m) if m % 1440 == 0 => format!("{}-day", m / 1440),
+                Some(m) if m % 60 == 0 => format!("{}-hour", m / 60),
+                Some(m) => format!("{m}-minute"),
+                None => "Limit".into(),
+            };
+            Some(Limit { name, percent: w["usedPercent"].as_f64()?, resets: w["resetsAt"].as_i64() })
+        }).collect();
+        if list.is_empty() { vec![] } else { vec![Signal::Usage(Report::Limits(list))] }
     }
 
     fn stop_now(&mut self) -> Vec<Signal> {
@@ -247,6 +276,21 @@ impl Wire for Codex {
                     _ => vec![],
                 }
             }
+            "account/rateLimits/updated" => self.limits(&params["rateLimits"]),
+            "thread/tokenUsage/updated" if self.thread.is_none() || params["threadId"].as_str() == self.thread.as_deref() => {
+                let usage = &params["tokenUsage"];
+                let n = |of: &Value, key: &str| of[key].as_u64().unwrap_or(0);
+                let mut out = vec![];
+                if let Some(input) = usage["total"]["inputTokens"].as_u64() {
+                    // Its input includes what came from the cache.
+                    let cached = n(&usage["total"], "cachedInputTokens");
+                    out.push(Signal::Usage(Report::Total(Tokens { fresh: input.saturating_sub(cached), cached, output: n(&usage["total"], "outputTokens") })));
+                }
+                if let Some(held) = usage["last"]["totalTokens"].as_u64() {
+                    out.push(Signal::Usage(Report::Context(held, usage["modelContextWindow"].as_u64())));
+                }
+                out
+            }
             "turn/completed" => {
                 self.turn = None;
                 self.stop = false;
@@ -264,7 +308,7 @@ mod tests {
     use super::*;
 
     fn codex() -> Codex {
-        let setup = Setup { bridge: "/app".into(), socket: "/sock".into(), folder: "/dir".into(), prompt: "P".into(), model: None, effort: "medium".into() };
+        let setup = Setup { bridge: "/app".into(), socket: "/sock".into(), folder: "/dir".into(), prompt: "P".into(), model: None, effort: "medium".into(), low: false };
         prepare(&mut Command::new("codex"), setup)
     }
 
@@ -322,6 +366,21 @@ mod tests {
         }
         let asked = c.receive(&json!({"id": 9, "method": "item/commandExecution/requestApproval", "params": {}}));
         assert!(matches!(&asked[..], [Signal::Send(m)] if m["error"].is_object()));
+    }
+
+    #[test]
+    fn usage_is_read_and_sparse_updates_keep_the_rest() {
+        let mut c = codex();
+        started(&mut c);
+        let window = |mins: u64, used: u64| json!({"usedPercent": used, "windowDurationMins": mins, "resetsAt": 99});
+        let limit = |name: &str, percent| Limit { name: name.into(), percent, resets: Some(99) };
+        assert_eq!(c.limits(&json!({"primary": window(300, 20), "secondary": window(10_080, 5)})), [Signal::Usage(Report::Limits(vec![limit("5-hour", 20.0), limit("Weekly", 5.0)]))]);
+        let update = |limits: Value| json!({"method": "account/rateLimits/updated", "params": {"rateLimits": limits}});
+        assert_eq!(c.receive(&update(json!({"limitId": "codex", "primary": window(300, 21), "secondary": null}))), [Signal::Usage(Report::Limits(vec![limit("5-hour", 21.0), limit("Weekly", 5.0)]))]);
+        assert!(c.receive(&update(json!({"limitId": "other", "primary": window(300, 90)}))).is_empty());
+        let usage = json!({"total": {"inputTokens": 1000, "cachedInputTokens": 700, "outputTokens": 50, "totalTokens": 1050}, "last": {"totalTokens": 400}, "modelContextWindow": 2000});
+        let out = c.receive(&json!({"method": "thread/tokenUsage/updated", "params": {"threadId": "t", "turnId": "u", "tokenUsage": usage}}));
+        assert_eq!(out, [Signal::Usage(Report::Total(Tokens { fresh: 300, cached: 700, output: 50 })), Signal::Usage(Report::Context(400, Some(2000)))]);
     }
 
     #[test]

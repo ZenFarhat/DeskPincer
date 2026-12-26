@@ -1,15 +1,17 @@
 //! The panel you type in, the overlay that shows what the agent is doing, and the menu bar item.
 //! Everything here runs on the main thread; other threads reach it through `post`.
 
-use super::permissions::{self, Access};
+use super::permissions::{self, Access, Pane, PANES};
 use crate::agent::Agent;
 use crate::control::{Control, Event, Mark};
 use crate::history::{Entry, History, NOTHING_YET};
+use crate::markdown::{self, Kind};
 use crate::provider::{self, Provider};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
 use crate::update::{self, Opening, Rest};
-use crate::{ax, capture, mic, trust, voice};
+use crate::usage::Usage;
+use crate::{mic, trust, voice};
 use core_graphics::geometry::CGRect;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -25,7 +27,12 @@ use std::sync::{Arc, Mutex};
 
 const WIDTH: f64 = 460.0;
 const PAD: f64 = 16.0;
+/// Height of the input row with one line of text in it.
 const ROW: f64 = 50.0;
+/// The usage line under it.
+const FOOT: f64 = 24.0;
+const LINE: f64 = 24.0;
+const MAX_LINES: f64 = 6.0;
 const MAX_REPLY: f64 = 300.0;
 const MAX_HISTORY: f64 = 440.0;
 
@@ -99,12 +106,36 @@ define_class!(
 
     unsafe impl NSControlTextEditingDelegate for Controller {
         #[unsafe(method(control:textView:doCommandBySelector:))]
-        fn command(&self, _: &NSControl, _: &NSTextView, command: Sel) -> bool {
+        fn command(&self, _: &NSControl, text: &NSTextView, command: Sel) -> bool {
+            // Return sends, which the field does by itself. With Shift it starts a new line.
+            let shift = || NSApplication::sharedApplication(self.mtm()).currentEvent().is_some_and(|e| e.modifierFlags().contains(NSEventModifierFlags::Shift));
+            let new_line = command == sel!(insertNewline:) && shift();
+            if new_line {
+                unsafe { text.insertNewlineIgnoringFieldEditor(None) };
+            }
             let escape = command == sel!(cancelOperation:);
             if escape {
                 UI.with(|ui| if let Some(ui) = ui.get() { ui.escape() });
             }
-            escape
+            new_line || escape
+        }
+        #[unsafe(method(controlTextDidChange:))]
+        fn typed(&self, _: &NSNotification) {
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.layout() });
+        }
+    }
+
+    unsafe impl NSTextDelegate for Controller {}
+
+    unsafe impl NSTextViewDelegate for Controller {
+        /// Links in replies. AppKit would open any kind of address.
+        #[unsafe(method(textView:clickedOnLink:atIndex:))]
+        fn clicked_link(&self, _: &NSTextView, link: &AnyObject, _: usize) -> bool {
+            let address = link.downcast_ref::<NSURL>().and_then(|u| u.absoluteString()).map(|s| s.to_string());
+            if let Some(url) = address.and_then(|a| markdown::safe_link(&a)).and_then(|a| NSURL::URLWithString(&NSString::from_str(&a))) {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            }
+            true
         }
     }
 
@@ -212,6 +243,25 @@ define_class!(
         fn allow_all(&self, _: &AnyObject) {
             UI.with(|ui| if let Some(ui) = ui.get() { trust::toggle(ui) });
         }
+        #[unsafe(method(lowTokens:))]
+        fn low_tokens(&self, _: &AnyObject) {
+            let on = !self.ivars().ctl.low_tokens.load(SeqCst);
+            self.ivars().agent.choose_low_tokens(on);
+        }
+        #[unsafe(method(usage:))]
+        fn usage(&self, _: &AnyObject) {
+            UI.with(|ui| if let Some(ui) = ui.get() { ui.toggle_usage() });
+        }
+        #[unsafe(method(openPane:))]
+        fn open_pane(&self, button: &NSButton) {
+            if let Some(pane) = PANES.get(button.tag() as usize) {
+                pane.open();
+            }
+        }
+        #[unsafe(method(reveal:))]
+        fn reveal(&self, _: &AnyObject) {
+            permissions::reveal();
+        }
         #[unsafe(method(checkUpdates:))]
         fn check_updates(&self, _: &AnyObject) {
             UI.with(|ui| if let Some(ui) = ui.get() { update::check(ui) });
@@ -224,6 +274,9 @@ define_class!(
                 item.setTitle(&NSString::from_str(&update::menu_title()));
             } else if action == Some(sel!(allowAll:)) {
                 let on = self.ivars().ctl.allow_all.load(SeqCst);
+                item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            } else if action == Some(sel!(lowTokens:)) {
+                let on = self.ivars().ctl.low_tokens.load(SeqCst);
                 item.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
             }
             if action == Some(sel!(pickProvider:)) {
@@ -257,7 +310,21 @@ pub struct Ui {
     stop: Retained<NSButton>,
     question: Retained<NSTextField>,
     allow: Retained<NSButton>,
+    allow_all: Retained<NSButton>,
     deny: Retained<NSButton>,
+    /// Shown while everything is allowed.
+    warning: Retained<NSTextField>,
+    warning_off: Retained<NSButton>,
+    /// For each of `PANES`, and the last to show the app in Finder.
+    panes: Vec<Retained<NSButton>>,
+    /// The permissions that the user is being asked for.
+    needs: RefCell<Vec<Pane>>,
+    usage: Retained<NSButton>,
+    spent: RefCell<Usage>,
+    /// The panel explains the usage instead of showing the last reply.
+    explaining: Cell<bool>,
+    /// Never shown; measures the text in the field.
+    ruler: Retained<NSTextField>,
     line: Retained<NSBox>,
     input: Retained<NSTextField>,
     mic: Retained<NSButton>,
@@ -321,10 +388,12 @@ pub fn run(agent: Arc<Agent>, ctl: Arc<Control>, settings: Arc<Mutex<Settings>>,
         }
         let permitted = ui.permitted();
         if let Some(mut note) = startup_note {
+            let access = Access::here();
             if !permitted {
-                note += &format!("\n\n{}", Access::here().request());
+                note += &format!("\n\n{}", access.request());
             }
             ui.handle(Event::Problem(note));
+            ui.need(if permitted { vec![] } else { access.missing() });
         }
     });
     agent.warm_up();
@@ -355,6 +424,8 @@ impl talk::Panel for Ui {
 
     fn say(&self, text: String) {
         self.history.borrow_mut().add(Entry::Note(text.clone()));
+        self.needs.replace(if text == mic::NOT_ALLOWED { vec![Pane::Microphone] } else { vec![] });
+        self.explaining.set(false);
         self.view.borrow_mut().reply = text;
         self.panel.orderFrontRegardless();
         self.layout();
@@ -375,6 +446,11 @@ impl talk::Panel for Ui {
         self.input.stringValue().to_string().trim().is_empty()
     }
 
+    fn answer(&self, yes: bool) {
+        self.history.borrow_mut().answered(yes, self.view.borrow().question.as_deref());
+        self.ctl.answer(yes);
+    }
+
     fn send(&self, text: String) {
         if self.permitted() {
             self.history.borrow_mut().add(Entry::You(text.clone()));
@@ -393,6 +469,8 @@ impl talk::Panel for Ui {
         self.mic.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&tip)).as_deref());
         self.mic.setContentTintColor(Some(&color));
         self.mic.setToolTip(Some(&tip));
+        // Turning the questions off or on again.
+        self.layout();
     }
 }
 
@@ -412,6 +490,81 @@ fn release_keyboard(panel: &NSPanel) {
     panel.orderFrontRegardless();
     NSAnimationContext::endGrouping();
     panel.setAnimationBehavior(animation);
+}
+
+/// A reply with its Markdown drawn. `more` ends it with the space before the next message.
+fn styled(mtm: MainThreadMarker, text: &str, more: bool) -> Retained<NSMutableAttributedString> {
+    let all = NSMutableAttributedString::new();
+    let blocks = markdown::parse(text);
+    let fonts = NSFontManager::sharedFontManager(mtm);
+    for (n, block) in blocks.iter().enumerate() {
+        let last = n + 1 == blocks.len();
+        let list = |b: &markdown::Block| matches!(b.kind, Kind::Item { .. });
+        let style = NSMutableParagraphStyle::new();
+        style.setParagraphSpacing(match blocks.get(n + 1) {
+            Some(next) if list(block) && list(next) => 3.0,
+            Some(_) => 8.0,
+            None if more => 12.0,
+            None => 0.0,
+        });
+        let (size, heavy): (f64, bool) = match block.kind {
+            Kind::Heading(1) => (18.0, true),
+            Kind::Heading(2) => (16.0, true),
+            Kind::Heading(_) => (14.5, true),
+            Kind::Code => (12.5, false),
+            _ => (14.0, false),
+        };
+        let mut lead = String::new();
+        if let Kind::Item { depth, marker } = &block.kind {
+            let (from, to) = (18.0 * *depth as f64, 18.0 * *depth as f64 + 20.0);
+            style.setFirstLineHeadIndent(from);
+            style.setHeadIndent(to);
+            let stop = unsafe { NSTextTab::initWithTextAlignment_location_options(NSTextTab::alloc(), NSTextAlignment::Left, to, &NSDictionary::new()) };
+            style.setTabStops(Some(&NSArray::from_retained_slice(&[stop])));
+            lead = format!("{}\t", marker.as_deref().unwrap_or(""));
+        }
+        let add = |text: &str, span: &markdown::Span| {
+            let code = span.code || block.kind == Kind::Code;
+            let weight = if heavy || span.bold { unsafe { NSFontWeightBold } } else { unsafe { NSFontWeightRegular } };
+            let mut font = if code { NSFont::monospacedSystemFontOfSize_weight(size.min(12.5), weight) } else { NSFont::systemFontOfSize_weight(size, weight) };
+            if span.italic {
+                font = fonts.convertFont_toHaveTrait(&font, NSFontTraitMask::ItalicFontMask);
+            }
+            // Line breaks inside a paragraph must not start a new one, with its spacing.
+            let text = NSString::from_str(&text.replace("\r\n", "\n").replace('\n', "\u{2028}"));
+            let part = NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &text);
+            let whole = NSRange::new(0, text.length());
+            let set = |key: &NSAttributedStringKey, value: &AnyObject| unsafe { part.addAttribute_value_range(key, value, whole) };
+            unsafe {
+                set(NSFontAttributeName, &font);
+                set(NSForegroundColorAttributeName, &NSColor::labelColor());
+                set(NSParagraphStyleAttributeName, &style);
+                if code {
+                    set(NSBackgroundColorAttributeName, &NSColor::quaternaryLabelColor());
+                }
+                if let Some(url) = span.link.as_deref().and_then(|l| NSURL::URLWithString(&NSString::from_str(l))) {
+                    set(NSLinkAttributeName, &url);
+                    set(NSToolTipAttributeName, &NSString::from_str(span.link.as_deref().unwrap_or_default()));
+                }
+            }
+            all.appendAttributedString(&part);
+        };
+        let plain = markdown::Span::default();
+        if !lead.is_empty() {
+            add(&lead, &plain);
+        }
+        if block.kind == Kind::Rule {
+            add(&"─".repeat(20), &plain);
+        }
+        for span in &block.spans {
+            add(&span.text, span);
+        }
+        if !last || more {
+            // A real end of the paragraph, unlike the line breaks above.
+            all.mutableString().appendString(ns_string!("\n"));
+        }
+    }
+    all
 }
 
 impl Ui {
@@ -470,6 +623,7 @@ impl Ui {
         reply.setEditable(false);
         reply.setSelectable(true);
         reply.setDrawsBackground(false);
+        reply.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         reply.setTextContainerInset(NSSize::new(0.0, 0.0));
         if let Some(container) = unsafe { reply.textContainer() } {
             container.setLineFragmentPadding(0.0);
@@ -490,6 +644,32 @@ impl Ui {
         let allow = button("Allow once", sel!(allow:));
         allow.setBezelColor(Some(&amber(1.0)));
         let deny = button("Don’t allow", sel!(deny:));
+        let allow_all = button(trust::BUTTON, sel!(allowAll:));
+        allow_all.setHasDestructiveAction(true);
+        let warning = label(12.0, &NSColor::systemRedColor());
+        warning.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium })));
+        warning.setStringValue(&NSString::from_str(trust::ON));
+        let warning_off = button(trust::OFF, sel!(allowAll:));
+        warning_off.setControlSize(NSControlSize::Small);
+        warning_off.sizeToFit();
+        let panes: Vec<_> = PANES
+            .iter()
+            .enumerate()
+            .map(|(n, pane)| {
+                let b = button(pane.button(), sel!(openPane:));
+                b.setTag(n as isize);
+                b
+            })
+            .chain([button("Reveal in Finder", sel!(reveal:))])
+            .collect();
+        let usage = button("", sel!(usage:));
+        usage.setBordered(false);
+        usage.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+        usage.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        usage.setAlignment(NSTextAlignment::Left);
+        usage.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        usage.setToolTip(Some(ns_string!("What these numbers mean")));
+        let ruler = label(17.0, &NSColor::labelColor());
 
         let line = NSBox::initWithFrame(NSBox::alloc(mtm), rect(0.0, 0.0, WIDTH, 1.0));
         line.setBoxType(NSBoxType::Separator);
@@ -501,7 +681,10 @@ impl Ui {
         input.setFont(Some(&NSFont::systemFontOfSize(17.0)));
         input.setPlaceholderString(Some(ns_string!("What should I do?")));
         if let Some(cell) = input.cell() {
-            cell.setScrollable(true);
+            // Long text wraps, and the panel makes room for it.
+            cell.setUsesSingleLineMode(false);
+            cell.setScrollable(false);
+            cell.setWraps(true);
             cell.setSendsActionOnEndEditing(false);
         }
         unsafe {
@@ -518,9 +701,13 @@ impl Ui {
         arrow.setImagePosition(NSCellImagePosition::ImageOnly);
         arrow.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
 
-        let parts: [&NSView; 11] = [&scroll, &spinner, &status, &stop, &question, &allow, &deny, &line, &input, &mic, &arrow];
+        let parts: [&NSView; 15] =
+            [&scroll, &spinner, &status, &stop, &question, &allow, &allow_all, &deny, &warning, &warning_off, &line, &input, &mic, &arrow, &usage];
         for v in parts {
             body.addSubview(v);
+        }
+        for b in &panes {
+            body.addSubview(b);
         }
 
         // The overlay never takes a click, and screenshots leave it out.
@@ -604,6 +791,7 @@ impl Ui {
         voice_menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
         voice_item.setSubmenu(Some(&voice_menu));
         menu.addItem(&voice_item);
+        menu.addItem(&item("Low Token Usage", Some(sel!(lowTokens:)), ""));
         menu.addItem(&item(trust::TITLE, Some(sel!(allowAll:)), ""));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&item(&update::menu_title(), Some(sel!(checkUpdates:)), ""));
@@ -638,9 +826,10 @@ impl Ui {
         NSApplication::sharedApplication(mtm).setMainMenu(Some(&main));
 
         let ui = Ui {
-            mtm, ctl: ctl.clone(), panel, body, scroll, reply, spinner, status, stop, question, allow, deny, line, input, mic, arrow, voices, overlay, border, ring, marks,
+            mtm, ctl: ctl.clone(), panel, body, scroll, reply, spinner, status, stop, question, allow, allow_all, deny, warning, warning_off, panes, usage, ruler, line, input, mic, arrow, voices, overlay, border, ring, marks,
             account, model_menu, provider_menu, installed: RefCell::default(), _status_item: status_item, controller,
             talk: Talk::new(agent, ctl.clone(), settings.clone()),
+            needs: RefCell::default(), spent: RefCell::default(), explaining: Cell::new(false),
             history: RefCell::default(), expanded: Cell::new(false), written: RefCell::default(),
             view: RefCell::new(View { reply: String::new(), status: None, question: None }),
         };
@@ -768,19 +957,37 @@ impl Ui {
         if access.complete() {
             return true;
         }
-        if !access.control {
-            ax::request_trust();
-        }
-        if !access.see {
-            capture::request_access();
-        }
-        self.handle(Event::Problem(access.request()));
+        permissions::ask(access);
+        self.ask_access(access);
         permissions::watch(access);
         false
     }
 
+    /// Says what is missing, with buttons that open the right pages.
+    pub fn ask_access(&self, access: Access) {
+        self.handle(Event::Problem(access.request()));
+        self.need(access.missing());
+    }
+
+    fn need(&self, panes: Vec<Pane>) {
+        self.needs.replace(panes);
+        self.layout();
+    }
+
+    fn toggle_usage(&self) {
+        self.expanded.set(false);
+        self.explaining.set(!self.explaining.get());
+        self.layout();
+    }
+
     fn handle(&self, e: Event) {
         self.history.borrow_mut().record(&e);
+        if matches!(e, Event::Working(_) | Event::Reply(_) | Event::Stopped(_) | Event::Problem(_)) {
+            self.needs.borrow_mut().clear();
+        }
+        if matches!(e, Event::Reply(_) | Event::Stopped(_) | Event::Problem(_)) {
+            self.explaining.set(false);
+        }
         let mut view = self.view.borrow_mut();
         match e {
             Event::Working(what) => {
@@ -826,6 +1033,11 @@ impl Ui {
             Event::Account(text) => return self.account.setTitle(&NSString::from_str(&text)),
             Event::Providers(list, current) => return self.list_providers(&list, current),
             Event::Models(list, current) => return self.list_models(&list, &current),
+            Event::Usage(now) => {
+                drop(view);
+                self.spent.replace(now);
+                return self.layout();
+            }
         }
         let working = view.status.is_some();
         drop(view);
@@ -833,12 +1045,8 @@ impl Ui {
         self.show_control(working);
     }
 
-    fn answer(&self, yes: bool) {
-        self.history.borrow_mut().answered(yes, self.view.borrow().question.as_deref());
-        self.ctl.answer(yes);
-    }
-
     fn toggle_history(&self) {
+        self.explaining.set(false);
         self.expanded.set(!self.expanded.get());
         self.layout();
     }
@@ -849,7 +1057,7 @@ impl Ui {
             let kept = self.history.borrow().entries().to_vec();
             if kept.is_empty() { vec![Entry::Note(NOTHING_YET.into())] } else { kept }
         } else {
-            let reply = self.view.borrow().reply.clone();
+            let reply = if self.explaining.get() { self.spent.borrow().details() } else { self.view.borrow().reply.clone() };
             if reply.is_empty() { vec![] } else { vec![Entry::Reply(reply)] }
         };
         let any = !entries.is_empty();
@@ -861,9 +1069,13 @@ impl Ui {
         }
         let all = NSMutableAttributedString::new();
         for (n, e) in now.1.iter().enumerate() {
+            if let Entry::Reply(t) = e {
+                all.appendAttributedString(&styled(self.mtm, t, n + 1 < now.1.len()));
+                continue;
+            }
             let (text, size, color, side) = match e {
                 Entry::You(t) => (t.clone(), 14.0, faint(0.8), NSTextAlignment::Right),
-                Entry::Reply(t) => (t.clone(), 14.0, NSColor::labelColor(), NSTextAlignment::Left),
+                Entry::Reply(_) => unreachable!(),
                 Entry::Step(t) | Entry::Note(t) => (if now.0 { format!("•  {t}") } else { t.clone() }, 12.0, faint(0.65), NSTextAlignment::Left),
                 Entry::NewConversation => ("New conversation".into(), 12.0, faint(0.5), NSTextAlignment::Center),
             };
@@ -893,6 +1105,23 @@ impl Ui {
         any
     }
 
+    /// Room for what is typed, up to a few lines. Beyond that the field scrolls.
+    fn typed_height(&self, width: f64) -> f64 {
+        let mut text = self.input.stringValue().to_string();
+        if text.is_empty() {
+            return LINE;
+        }
+        if text.ends_with('\n') {
+            // Otherwise the empty last line, where the cursor is, does not count.
+            text.push(' ');
+        }
+        self.ruler.setStringValue(&NSString::from_str("X"));
+        let one = self.ruler.sizeThatFits(NSSize::new(width, 10_000.0)).height;
+        self.ruler.setStringValue(&NSString::from_str(&text));
+        let all = self.ruler.sizeThatFits(NSSize::new(width, 10_000.0)).height;
+        LINE + (all - one).clamp(0.0, one * (MAX_LINES - 1.0)).ceil()
+    }
+
     /// Stacks whatever is currently needed above the input row and grows the panel upwards.
     fn layout(&self) {
         let open = self.expanded.get();
@@ -903,25 +1132,66 @@ impl Ui {
         let any = self.write();
         let view = self.view.borrow();
         let inner = WIDTH - 2.0 * PAD;
-        self.input.setFrame(rect(PAD, (ROW - 24.0) / 2.0, inner - 68.0, 24.0));
-        self.mic.setFrame(rect(WIDTH - PAD - 58.0, (ROW - 28.0) / 2.0, 28.0, 28.0));
-        self.arrow.setFrame(rect(WIDTH - PAD - 26.0, (ROW - 28.0) / 2.0, 28.0, 28.0));
+        let typed = self.typed_height(inner - 68.0);
+        let row = FOOT + ROW - LINE + typed;
+        self.usage.setTitle(&NSString::from_str(&self.spent.borrow().line()));
+        self.usage.setFrame(rect(PAD, 6.0, inner, 16.0));
+        self.input.setFrame(rect(PAD, FOOT + (ROW - LINE) / 2.0, inner - 68.0, typed));
+        self.mic.setFrame(rect(WIDTH - PAD - 58.0, FOOT + (ROW - 28.0) / 2.0, 28.0, 28.0));
+        self.arrow.setFrame(rect(WIDTH - PAD - 26.0, FOOT + (ROW - 28.0) / 2.0, 28.0, 28.0));
         let (symbol, tip) = if open { ("chevron.down", "Hide the conversation") } else { ("chevron.up", "Show the conversation so far") };
         let tip = NSString::from_str(tip);
         self.arrow.setImage(NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), Some(&tip)).as_deref());
         self.arrow.setToolTip(Some(&tip));
-        let mut y = ROW;
+        let mut y = row;
+
+        let free = self.ctl.allow_all.load(SeqCst);
+        self.warning.setHidden(!free);
+        self.warning_off.setHidden(!free);
+        if free {
+            let b = self.warning_off.frame().size;
+            self.warning_off.setFrameOrigin(NSPoint::new(WIDTH - PAD - b.width, y + (32.0 - b.height) / 2.0));
+            self.warning.setFrame(rect(PAD, y + 8.0, inner - b.width - 12.0, 16.0));
+            y += 32.0;
+        }
+
+        let needs = self.needs.borrow();
+        let mut left = PAD;
+        let mut tall = 0.0;
+        // From the bottom up, so the last row comes first.
+        for (n, b) in self.panes.iter().enumerate().rev() {
+            // Finder helps where a list can lack the app.
+            let wanted = PANES.get(n).map_or(needs.iter().any(|p| *p != Pane::Microphone), |p| needs.contains(p));
+            b.setHidden(!wanted);
+            if !wanted {
+                continue;
+            }
+            let size = b.frame().size;
+            if tall > 0.0 && left + size.width > WIDTH - PAD {
+                left = PAD;
+                y += tall + 4.0;
+            }
+            if tall == 0.0 {
+                y += 12.0;
+            }
+            b.setFrameOrigin(NSPoint::new(left, y));
+            left += size.width + 8.0;
+            tall = size.height;
+        }
+        y += tall;
+        drop(needs);
 
         let question = view.question.as_deref();
-        for v in [&self.allow, &self.deny] {
+        for v in [&self.allow, &self.allow_all, &self.deny] {
             v.setHidden(question.is_none());
         }
         self.question.setHidden(question.is_none());
         if let Some(q) = question {
             y += 12.0;
-            let (a, d) = (self.allow.frame().size, self.deny.frame().size);
+            let (a, all) = (self.allow.frame().size, self.allow_all.frame().size);
             self.allow.setFrameOrigin(NSPoint::new(WIDTH - PAD - a.width, y));
-            self.deny.setFrameOrigin(NSPoint::new(WIDTH - PAD - a.width - 8.0 - d.width, y));
+            self.allow_all.setFrameOrigin(NSPoint::new(WIDTH - PAD - a.width - 8.0 - all.width, y));
+            self.deny.setFrameOrigin(NSPoint::new(PAD, y));
             y += a.height + 10.0;
             self.question.setStringValue(&NSString::from_str(q));
             let h = self.question.sizeThatFits(NSSize::new(inner, 1000.0)).height.min(120.0);
@@ -947,7 +1217,7 @@ impl Ui {
         self.scroll.setHidden(!any);
         if any {
             let room = self.panel.screen().map_or(MAX_HISTORY, |s| s.visibleFrame().size.height * 0.6);
-            let most = if open { MAX_HISTORY.min(room) } else { MAX_REPLY };
+            let most = if open || self.explaining.get() { MAX_HISTORY.min(room) } else { MAX_REPLY };
             self.scroll.setFrameSize(NSSize::new(inner, most));
             let height = unsafe { self.reply.layoutManager().zip(self.reply.textContainer()) }
                 .map(|(manager, container)| {
@@ -967,8 +1237,8 @@ impl Ui {
             y += gap + h + 14.0;
         }
 
-        self.line.setHidden(y <= ROW);
-        self.line.setFrame(rect(0.0, ROW, WIDTH, 1.0));
+        self.line.setHidden(y <= row);
+        self.line.setFrame(rect(0.0, row, WIDTH, 1.0));
         let mut frame = self.panel.frame();
         frame.size = NSSize::new(WIDTH, y);
         self.panel.setFrame_display(frame, true);

@@ -3,7 +3,6 @@
 //! The provider starts `deskpincer mcp-bridge <socket>`, which only copies bytes to the running
 //! app. The app does the work itself, because it is the one with the system permissions.
 
-use crate::desktop::{tool_list, Desktop};
 use crate::process::{parent, peer_pid, UnixListener, UnixStream};
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -20,9 +19,18 @@ pub fn already_running(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
+/// What answers the provider's calls.
+pub trait Tools: Send + Sync {
+    /// A provider connected, which knows nothing yet.
+    fn begin(&self) {}
+    fn list(&self) -> Value;
+    /// Runs a tool and returns an MCP tool result.
+    fn call(&self, name: &str, args: Value) -> Value;
+}
+
 /// `provider_pid` is the process we started. Only its descendants may use the socket: this
 /// app can click anywhere, and other programs must not borrow that power.
-pub fn serve(path: &Path, desktop: Arc<Desktop>, provider_pid: Arc<AtomicU32>) -> Result<()> {
+pub fn serve(path: &Path, desktop: Arc<dyn Tools>, provider_pid: Arc<AtomicU32>) -> Result<()> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     std::thread::spawn(move || {
@@ -52,7 +60,7 @@ fn descends_from(mut pid: u32, root: u32) -> bool {
     false
 }
 
-fn talk(stream: UnixStream, desktop: Arc<Desktop>) {
+fn talk(stream: UnixStream, desktop: Arc<dyn Tools>) {
     let Ok(out) = stream.try_clone() else { return };
     let out = Arc::new(Mutex::new(out));
     for line in BufReader::new(stream).lines() {
@@ -61,24 +69,27 @@ fn talk(stream: UnixStream, desktop: Arc<Desktop>) {
         let (out, desktop) = (out.clone(), desktop.clone());
         // Tools can take minutes when the user is asked something; pings must still be answered.
         std::thread::spawn(move || {
-            if let Some(reply) = answer(&message, &desktop) {
+            if let Some(reply) = answer(&message, &*desktop) {
                 let _ = writeln!(out.lock().unwrap(), "{reply}");
             }
         });
     }
 }
 
-fn answer(message: &Value, desktop: &Desktop) -> Option<Value> {
+fn answer(message: &Value, desktop: &dyn Tools) -> Option<Value> {
     let id = message.get("id")?;
     let params = &message["params"];
     let result = match message["method"].as_str()? {
-        "initialize" => json!({
-            "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "deskpincer", "version": env!("CARGO_PKG_VERSION")}
-        }),
+        "initialize" => {
+            desktop.begin();
+            json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "deskpincer", "version": env!("CARGO_PKG_VERSION")}
+            })
+        }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tool_list()}),
+        "tools/list" => json!({"tools": desktop.list()}),
         "tools/call" => {
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             desktop.call(params["name"].as_str().unwrap_or(""), args)

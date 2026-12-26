@@ -6,8 +6,10 @@ mod desktop;
 mod geom;
 mod guard;
 mod history;
+mod markdown;
 mod mcp;
 mod provider;
+mod scene;
 mod settings;
 mod talk;
 mod takeover;
@@ -15,6 +17,7 @@ mod tree;
 mod trust;
 mod typing;
 mod update;
+mod usage;
 mod voice;
 mod wire;
 
@@ -64,6 +67,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 })
             });
+            use mcp::Tools;
             let desk = desktop::Desktop::new(ctl);
             for call in args[2..].chunks(2) {
                 let input = serde_json::from_str(call.get(1).map(String::as_str).unwrap_or("{}"))?;
@@ -100,6 +104,7 @@ fn app(opening: update::Opening) -> anyhow::Result<()> {
     let settings = Arc::new(Mutex::new(settings));
     let ctl = Arc::new(Control::new(ui::post));
     ctl.takeover.store(settings.lock().unwrap().takeover, std::sync::atomic::Ordering::SeqCst);
+    ctl.low_tokens.store(settings.lock().unwrap().low_tokens, std::sync::atomic::Ordering::SeqCst);
     let socket = mcp::socket_path();
     if mcp::already_running(&socket) {
         eprintln!("DeskPincer is already running. Look for its icon.");

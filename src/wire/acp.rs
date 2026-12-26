@@ -3,6 +3,7 @@
 
 use super::{foreign, text_of, Setup, Signal, Wire, TOOLS};
 use crate::provider::Provider;
+use crate::usage::Report;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::process::Command;
@@ -274,6 +275,8 @@ impl Wire for Acp {
                 self.said += update["content"]["text"].as_str().unwrap_or_default();
                 earlier.into_iter().collect()
             }
+            // The only usage that the protocol settles: how full the context is.
+            Some("usage_update") => update["used"].as_u64().map(|used| Signal::Usage(Report::Context(used, update["size"].as_u64()))).into_iter().collect(),
             Some("tool_call") => {
                 let title = update["title"].as_str().unwrap_or("unknown");
                 if !self.is_ours(title) {
@@ -292,7 +295,7 @@ mod tests {
 
     fn acp(provider: Provider, model: Option<&str>) -> Acp {
         let folder = std::env::temp_dir();
-        let setup = Setup { bridge: "/app".into(), socket: "/sock".into(), folder, prompt: "P".into(), model: model.map(Into::into), effort: "medium".into() };
+        let setup = Setup { bridge: "/app".into(), socket: "/sock".into(), folder, prompt: "P".into(), model: model.map(Into::into), effort: "medium".into(), low: false };
         prepare(provider, &mut Command::new("x"), setup).unwrap()
     }
 
@@ -353,6 +356,7 @@ mod tests {
         for title in ["run_shell_command", "look", "look (evil MCP Server)"] {
             assert!(matches!(update(json!({"sessionUpdate": "tool_call", "title": title}))[..], [Signal::Fatal(_)]));
         }
+        assert_eq!(a.receive(&json!({"method": "session/update", "params": {"update": {"sessionUpdate": "usage_update", "used": 5, "size": 10}}})), [Signal::Usage(Report::Context(5, Some(10)))]);
         let options = json!([{"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]);
         for (title, answer) in [("act (desk MCP Server)", "y"), ("rm -rf", "n")] {
             let out = a.receive(&json!({"id": 5, "method": "session/request_permission", "params": {"toolCall": {"title": title}, "options": options}}));

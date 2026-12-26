@@ -26,9 +26,11 @@ pub trait Panel {
     /// Hands the keyboard back to the app underneath.
     fn let_go(&self);
     fn field_is_empty(&self) -> bool;
+    /// Answers the question that is open, as its buttons do.
+    fn answer(&self, yes: bool);
     /// Hands over a message, unless the system does not let us work yet.
     fn send(&self, text: String);
-    /// The hint, the microphone button or the chosen model changed.
+    /// The hint, the microphone button, the chosen model or the leave to do everything changed.
     fn show_voice(&self);
 }
 
@@ -82,7 +84,6 @@ impl Talk {
                 _ => words.clone(),
             },
             (None, Some(percent)) => format!("Downloading for voice… {percent}%"),
-            (None, None) if self.ctl.allow_all.load(SeqCst) => "What should I do? All actions are allowed".into(),
             (None, None) => "What should I do?".into(),
         }
     }

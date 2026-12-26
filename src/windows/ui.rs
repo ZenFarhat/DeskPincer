@@ -8,13 +8,15 @@ use crate::agent::Agent;
 use crate::control::{Control, Event, Mark};
 use crate::geom::{Point, Rect};
 use crate::history::{Entry, History, NOTHING_YET};
+use crate::markdown::{self, flow::{self, Face, Page}};
 use crate::provider::{self, Provider};
 use crate::settings::Settings;
 use crate::talk::{self, Panel as _, Talk};
 use crate::update::{self, Opening, Rest};
+use crate::usage::Usage;
 use crate::{mic, trust, voice};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicIsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,15 +27,19 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenC
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{EM_GETLINECOUNT, EM_SCROLLCARET, EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WIDTH: f64 = 460.0;
 const PAD: f64 = 16.0;
+/// Height of the input row with one line of text in it.
 const ROW: f64 = 50.0;
+/// The usage line under it.
+const FOOT: f64 = 22.0;
+const MAX_LINES: i32 = 6;
 const MAX_REPLY: f64 = 300.0;
 const MAX_HISTORY: f64 = 440.0;
 /// Room around the panel for its shadow.
@@ -52,6 +58,7 @@ const NEW_CHAT: usize = 2;
 const QUIT: usize = 3;
 const UPDATE: usize = 4;
 const ALLOW_ALL: usize = 5;
+const LOW_TOKENS: usize = 6;
 const PROVIDER: usize = 10;
 const VOICE: usize = 20;
 /// The system's choice of microphone. The connected ones follow.
@@ -121,7 +128,13 @@ enum Button {
     Deny,
     History,
     Mic,
+    AllowAll,
+    TurnOff,
+    Usage,
+    Microphone,
 }
+
+const BUTTONS: usize = 9;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Style {
@@ -137,6 +150,8 @@ struct Item {
     bubble: Option<RECT>,
     style: Style,
     text: String,
+    /// Replies are drawn from this instead, relative to `at`.
+    page: Option<Page>,
 }
 
 /// Where everything goes once the panel has reached its full height, counted from its top left corner.
@@ -144,6 +159,8 @@ struct Item {
 struct Layout {
     height: i32,
     line: i32,
+    /// "All actions are allowed", while they are.
+    warning: RECT,
     status: RECT,
     question: RECT,
     content: RECT,
@@ -162,7 +179,7 @@ struct Moves {
     scroll: Glide,
     /// The arrow turning when the history opens.
     open: Glide,
-    hover: [Glide; 5],
+    hover: [Glide; BUTTONS],
     ring: [Glide; 2],
     /// The amber edge and ring appearing and disappearing.
     glow: Glide,
@@ -172,12 +189,12 @@ impl Moves {
     fn new() -> Self {
         let unit = |pace| Glide::new(0.0, pace, 0.004);
         Moves {
-            height: Glide::new(ROW, 0.06, 0.5),
+            height: Glide::new(ROW + FOOT, 0.06, 0.5),
             alpha: unit(0.05),
             fade: unit(0.09),
             scroll: Glide::new(0.0, 0.07, 0.5),
             open: unit(0.06),
-            hover: [unit(0.04); 5],
+            hover: [unit(0.04); BUTTONS],
             ring: [Glide::new(0.0, 0.05, 0.5); 2],
             glow: unit(0.09),
         }
@@ -189,17 +206,34 @@ struct Fonts {
     medium: HFONT,
     reply: HFONT,
     input: HFONT,
+    /// For replies, made when first needed.
+    faces: RefCell<HashMap<Face, HFONT>>,
+    scale: f64,
 }
 
 impl Fonts {
     fn new(s: f64) -> Self {
-        Fonts { small: font(12.0 * s, 400), medium: font(13.0 * s, 500), reply: font(14.0 * s, 400), input: font(17.0 * s, 400) }
+        Fonts { small: font(12.0 * s, 400), medium: font(13.0 * s, 500), reply: font(14.0 * s, 400), input: font(17.0 * s, 400), faces: RefCell::default(), scale: s }
+    }
+
+    fn face(&self, f: Face) -> HFONT {
+        *self.faces.borrow_mut().entry(f).or_insert_with(|| {
+            let size = match f.heading {
+                1 => 18.0,
+                2 => 16.0,
+                3 => 14.5,
+                _ if f.code => 13.0,
+                _ => 14.0,
+            };
+            paint::styled_font(size * self.scale, if f.bold { 700 } else { 400 }, f.italic, f.code)
+        })
     }
 }
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for f in [self.small, self.medium, self.reply, self.input] {
+        let faces = self.faces.take();
+        for f in [self.small, self.medium, self.reply, self.input].into_iter().chain(faces.into_values()) {
             let _ = unsafe { DeleteObject(f.into()) };
         }
     }
@@ -214,6 +248,7 @@ struct Colors {
     faint: Color,
     line: Color,
     button: Color,
+    link: Color,
     brush: HBRUSH,
 }
 
@@ -226,7 +261,8 @@ impl Colors {
         let grey = |v: u8| [v as f64; 3];
         let [back, text, faint, line, button] =
             if light != 0 { [0xFA, 0x1B, 0x6E, 0xDC, 0xE9] } else { [0x2B, 0xF3, 0xA6, 0x44, 0x42] }.map(grey);
-        Colors { back, text, faint, line, button, brush: unsafe { CreateSolidBrush(paint::rgb(back)) } }
+        let link = if light != 0 { [0.0, 95.0, 184.0] } else { [118.0, 185.0, 237.0] };
+        Colors { back, text, faint, line, button, link, brush: unsafe { CreateSolidBrush(paint::rgb(back)) } }
     }
 }
 
@@ -274,6 +310,13 @@ pub struct Ui {
     hovered: Cell<Option<Button>>,
     pressed: Cell<Option<Button>>,
     changed: Cell<bool>,
+    /// Lines in the text field that there is room for.
+    lines: Cell<i32>,
+    spent: RefCell<Usage>,
+    /// The panel explains the usage instead of showing the last reply.
+    explaining: Cell<bool>,
+    /// Windows does not let us use the microphone, and a button opens the page for it.
+    needs_mic: Cell<bool>,
     last_step: Cell<Instant>,
     last_draw: Cell<Instant>,
     begun: Instant,
@@ -377,6 +420,8 @@ impl talk::Panel for Ui {
 
     fn say(&self, text: String) {
         self.history.borrow_mut().add(Entry::Note(text.clone()));
+        self.needs_mic.set(text == mic::NOT_ALLOWED);
+        self.explaining.set(false);
         self.view.borrow_mut().reply = text;
         self.moves.borrow_mut().fade.jump(0.0);
         self.arrange();
@@ -402,6 +447,11 @@ impl talk::Panel for Ui {
         text_in(self.input).trim().is_empty()
     }
 
+    fn answer(&self, yes: bool) {
+        self.history.borrow_mut().answered(yes, self.view.borrow().question.as_deref());
+        self.ctl.answer(yes);
+    }
+
     fn send(&self, text: String) {
         self.history.borrow_mut().add(Entry::You(text.clone()));
         self.agent.send(text);
@@ -410,8 +460,8 @@ impl talk::Panel for Ui {
     fn show_voice(&self) {
         // The hint is painted by the text field, the button by the panel.
         let _ = unsafe { InvalidateRect(Some(self.input), None, true) };
-        self.changed.set(true);
-        self.animate();
+        // Turning the questions off or on again takes a row.
+        self.arrange();
     }
 }
 
@@ -450,7 +500,7 @@ impl Ui {
             let panel = CreateWindowExW(style | WS_EX_NOACTIVATE, PANEL_CLASS, w!("DeskPincer"), WS_POPUP, 0, 0, 10, 10, None, None, Some(module), None)?;
             let host = CreateWindowExW(style, w!("DeskPincerInput"), w!("DeskPincer input"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 10, 10, Some(panel), None, Some(module), None)?;
             SetLayeredWindowAttributes(host, COLORREF(0), 0, LWA_ALPHA)?;
-            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32);
             let input = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!("What should I do?"), style, 0, 0, 10, 10, Some(host), None, Some(module), None)?;
             set_text(input, "");
             let _ = SetWindowSubclass(input, Some(edit_proc), 1, 0);
@@ -487,6 +537,10 @@ impl Ui {
                 hovered: Cell::new(None),
                 pressed: Cell::new(None),
                 changed: Cell::new(false),
+                lines: Cell::new(1),
+                spent: RefCell::default(),
+                explaining: Cell::new(false),
+                needs_mic: Cell::new(false),
                 last_step: Cell::new(Instant::now()),
                 last_draw: Cell::new(Instant::now()),
                 begun: Instant::now(),
@@ -583,6 +637,7 @@ impl Ui {
             add(menu, MF_POPUP, providers.0 as usize, "Provider");
             add(menu, MF_POPUP, models.0 as usize, "Model");
             add(menu, MF_POPUP, voices.0 as usize, "Voice");
+            add(menu, mark(self.ctl.low_tokens.load(SeqCst)), LOW_TOKENS, "Low Token Usage");
             let usable = if trust::available(self) { MENU_ITEM_FLAGS(0) } else { MF_GRAYED };
             add(menu, mark(self.ctl.allow_all.load(SeqCst)) | usable, ALLOW_ALL, trust::TITLE);
             add(menu, MF_SEPARATOR, 0, "");
@@ -606,6 +661,10 @@ impl Ui {
             UPDATE => {
                 self.let_go();
                 update::check(self);
+            }
+            LOW_TOKENS => {
+                self.agent.choose_low_tokens(!self.ctl.low_tokens.load(SeqCst));
+                self.let_go();
             }
             ALLOW_ALL => {
                 trust::toggle(self);
@@ -637,9 +696,22 @@ impl Ui {
         let (left, bottom) = self.anchor.get();
         let line = measure(self.fonts.borrow().input, "Ag", 1000).1;
         let (row, width) = (self.px(ROW), self.px(WIDTH - 2.0 * PAD - 68.0));
+        // Further lines grow upwards, away from the usage line.
+        let (bottom, tall) = (bottom - self.px(FOOT) - (row - line) / 2, line * self.lines.get());
         unsafe {
-            let _ = SetWindowPos(self.host, None, left + self.px(PAD), bottom - row + (row - line) / 2, width, line, SWP_NOACTIVATE | SWP_NOZORDER);
-            let _ = MoveWindow(self.input, 0, 0, width, line, true);
+            let _ = SetWindowPos(self.host, None, left + self.px(PAD), bottom - tall, width, tall, SWP_NOACTIVATE | SWP_NOZORDER);
+            let _ = MoveWindow(self.input, 0, 0, width, tall, true);
+        }
+    }
+
+    /// Makes room for what is typed, up to a few lines. Beyond that the field scrolls.
+    fn typed(&self) {
+        let lines = unsafe { SendMessageW(self.input, EM_GETLINECOUNT, None, None) }.0.clamp(1, MAX_LINES as isize) as i32;
+        if self.lines.replace(lines) != lines {
+            self.place_input();
+            self.arrange();
+            // What scrolled away while there was less room comes back.
+            unsafe { SendMessageW(self.input, EM_SCROLLCARET, None, None) };
         }
     }
 
@@ -706,27 +778,35 @@ impl Ui {
     }
 
     fn submit(&self) {
-        let text = text_in(self.input);
+        let text = text_in(self.input).replace("\r\n", "\n");
         let text = text.trim();
         if text.is_empty() {
             return;
         }
         set_text(self.input, "");
+        self.typed();
         self.let_go();
         self.send(text.to_string());
     }
 
     fn click(&self, b: Button) {
-        let answer = |yes| {
-            self.history.borrow_mut().answered(yes, self.view.borrow().question.as_deref());
-            self.ctl.answer(yes);
-        };
         match b {
             Button::Stop => self.agent.stop("Stopped."),
-            Button::Allow => answer(true),
-            Button::Deny => answer(false),
+            Button::Allow => self.answer(true),
+            Button::Deny => self.answer(false),
+            Button::AllowAll | Button::TurnOff => trust::toggle(self),
+            Button::Microphone => {
+                let _ = apps::open_url("ms-settings:privacy-microphone");
+            }
+            Button::Usage => {
+                self.expanded.set(false);
+                self.explaining.set(!self.explaining.get());
+                self.moves.borrow_mut().fade.jump(0.0);
+                self.arrange();
+            }
             Button::Mic => talk::press(self),
             Button::History => {
+                self.explaining.set(false);
                 self.expanded.set(!self.expanded.get());
                 self.layout.borrow_mut().long = 0;
                 self.moves.borrow_mut().fade.jump(0.0);
@@ -743,6 +823,12 @@ impl Ui {
         let mut view = self.view.borrow().clone();
         let mut raise = false;
         self.history.borrow_mut().record(&e);
+        if matches!(e, Event::Working(_) | Event::Reply(_) | Event::Stopped(_) | Event::Problem(_)) {
+            self.needs_mic.set(false);
+        }
+        if matches!(e, Event::Reply(_) | Event::Stopped(_) | Event::Problem(_)) {
+            self.explaining.set(false);
+        }
         match e {
             Event::Working(what) => {
                 if view.status.is_none() {
@@ -793,6 +879,10 @@ impl Ui {
                 self.models.replace((list, current));
                 return;
             }
+            Event::Usage(now) => {
+                self.spent.replace(now);
+                return self.arrange();
+            }
             Event::Account(text) => {
                 self.account.replace(text);
                 return;
@@ -813,20 +903,20 @@ impl Ui {
     /// The texts in the scrolling part, and their height together.
     fn items(&self, inner: i32) -> (Vec<Item>, i32) {
         let px = |v| self.px(v);
-        let (small, reply) = {
-            let f = self.fonts.borrow();
-            (f.small, f.reply)
-        };
+        let fonts = self.fonts.borrow();
+        let (small, reply) = (fonts.small, fonts.reply);
+        let ruler = paint::Ruler::new();
         let mut items = vec![];
         let mut y = 0;
         let mut add = |style, text: &str| {
+            let page = (style == Style::Plain).then(|| flow::lay_out(&markdown::parse(text), inner, self.scale.get(), |t, f| ruler.size(fonts.face(f), t)));
             let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
             let (font, room) = match style {
                 Style::Plain => (reply, inner),
                 Style::You => (reply, inner * 4 / 5 - px(24.0)),
                 Style::Step | Style::Divider => (small, inner - px(14.0)),
             };
-            let (w, h) = measure(font, &text, room);
+            let (w, h) = page.as_ref().map_or_else(|| measure(font, &text, room), |p| (room, p.height));
             let close = style == Style::Step && matches!(items.last(), Some(Item { style: Style::Step, .. }));
             if !items.is_empty() {
                 y += if close { px(3.0) } else { px(12.0) };
@@ -835,10 +925,10 @@ impl Ui {
                 Style::You => {
                     let w = w.min(room);
                     let bubble = RECT { left: inner - w - px(24.0), top: y, right: inner, bottom: y + h + px(14.0) };
-                    Item { at: RECT { left: bubble.left + px(12.0), top: y + px(7.0), right: inner - px(12.0), bottom: y + px(7.0) + h }, bubble: Some(bubble), style, text }
+                    Item { at: RECT { left: bubble.left + px(12.0), top: y + px(7.0), right: inner - px(12.0), bottom: y + px(7.0) + h }, bubble: Some(bubble), style, text, page }
                 }
-                Style::Plain | Style::Divider => Item { at: RECT { left: 0, top: y, right: inner, bottom: y + h }, bubble: None, style, text },
-                Style::Step => Item { at: RECT { left: px(14.0), top: y, right: inner, bottom: y + h }, bubble: None, style, text },
+                Style::Plain | Style::Divider => Item { at: RECT { left: 0, top: y, right: inner, bottom: y + h }, bubble: None, style, text, page },
+                Style::Step => Item { at: RECT { left: px(14.0), top: y, right: inner, bottom: y + h }, bubble: None, style, text, page },
             };
             y = item.bubble.unwrap_or(item.at).bottom;
             items.push(item);
@@ -856,6 +946,8 @@ impl Ui {
                     Entry::NewConversation => add(Style::Divider, "New conversation"),
                 }
             }
+        } else if self.explaining.get() {
+            add(Style::Plain, &self.spent.borrow().details());
         } else if !self.view.borrow().reply.is_empty() {
             add(Style::Plain, &self.view.borrow().reply);
         }
@@ -878,7 +970,7 @@ impl Ui {
         if !l.items.is_empty() {
             let (left, bottom) = self.anchor.get();
             let room = capture::display(Point::new(left as f64, bottom as f64 - 1.0)).size.height * 0.6;
-            let most = if self.expanded.get() { px(MAX_HISTORY).min(room as i32) } else { px(MAX_REPLY) };
+            let most = if self.expanded.get() || self.explaining.get() { px(MAX_HISTORY).min(room as i32) } else { px(MAX_REPLY) };
             y += px(14.0);
             l.content = RECT { left: pad, top: y, right: pad + inner, bottom: y + long.min(most) };
             y = l.content.bottom + px(if view.status.is_some() && view.question.is_none() { 4.0 } else { 14.0 });
@@ -892,7 +984,9 @@ impl Ui {
             let right = width - pad;
             l.buttons.push((Button::Allow, RECT { left: right - a, top: y, right, bottom: y + tall }));
             let right = right - a - px(8.0);
-            l.buttons.push((Button::Deny, RECT { left: right - d, top: y, right, bottom: y + tall }));
+            let all = button(trust::BUTTON);
+            l.buttons.push((Button::AllowAll, RECT { left: right - all, top: y, right, bottom: y + tall }));
+            l.buttons.push((Button::Deny, RECT { left: pad, top: y, right: pad + d, bottom: y + tall }));
             y += tall + px(12.0);
         } else if view.status.is_some() {
             let b = button(STOP);
@@ -901,9 +995,22 @@ impl Ui {
             l.status = RECT { left: pad, top: y, right: width - pad - b - px(12.0), bottom: y + px(40.0) };
             y += px(40.0);
         }
+        if self.needs_mic.get() {
+            l.buttons.push((Button::Microphone, RECT { left: pad, top: y, right: pad + button(MICROPHONE), bottom: y + tall }));
+            y += tall + px(12.0);
+        }
+        if self.ctl.allow_all.load(SeqCst) {
+            let b = button(trust::OFF);
+            l.buttons.push((Button::TurnOff, RECT { left: width - pad - b, top: y, right: width - pad, bottom: y + tall }));
+            l.warning = RECT { left: pad, top: y, right: width - pad - b - px(12.0), bottom: y + tall };
+            y += tall + px(6.0);
+        }
         l.line = y;
-        l.height = y + px(ROW);
-        let top = y + (px(ROW) - tall) / 2;
+        let one = measure(self.fonts.borrow().input, "Ag", 1000).1;
+        let row = px(ROW) + one * (self.lines.get() - 1);
+        l.height = y + row + px(FOOT);
+        l.buttons.push((Button::Usage, RECT { left: pad, top: y + row - px(4.0), right: width - pad, bottom: l.height - px(6.0) }));
+        let top = y + row - px(ROW) + (px(ROW) - tall) / 2;
         let right = width - pad + px(6.0);
         l.buttons.push((Button::History, RECT { left: right - tall, top, right, bottom: top + tall }));
         let right = right - tall - px(4.0);
@@ -1030,6 +1137,24 @@ impl Ui {
                     p.round_box(boxed(place(b)), 10.0 * s, None, c.button, t);
                 }
                 let wrap = DT_WORDBREAK | DT_EDITCONTROL;
+                if let Some(page) = &item.page {
+                    for b in &page.panels {
+                        let r = rect((at.left + b.x) as f64, (at.top + b.y) as f64, b.w as f64, (b.h as f64).max(1.0));
+                        p.round_box(r, if b.h > 0 { 5.0 * s } else { 0.0 }, None, if b.h > 0 { c.button } else { c.line }, t);
+                    }
+                    for run in &page.runs {
+                        let to = RECT { left: at.left + run.x, top: at.top + run.y, right: at.left + run.x + run.w + 1, bottom: at.top + run.y + run.h };
+                        if to.bottom < window.top || to.top > window.bottom {
+                            continue;
+                        }
+                        let color = if run.link.is_some() { c.link } else { c.text };
+                        p.write(&run.text, fonts.face(run.face), mix(c.back, color, t), to, DT_SINGLELINE | DT_NOCLIP);
+                        if run.link.is_some() {
+                            p.round_box(rect(to.left as f64, to.bottom as f64 - 2.0 * s, run.w as f64, s.max(1.0)), 0.0, None, mix(c.back, color, t), 1.0);
+                        }
+                    }
+                    continue;
+                }
                 match item.style {
                     Style::Plain | Style::You => p.write(&item.text, fonts.reply, mix(c.back, c.text, t), at, wrap),
                     Style::Step => {
@@ -1070,6 +1195,9 @@ impl Ui {
             r.left += self.px(24.0);
             p.write(text, fonts.small, c.faint, r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
         }
+        if l.warning.bottom > l.warning.top {
+            p.write(trust::ON, fonts.medium, RED, shift(l.warning), DT_SINGLELINE | DT_VCENTER);
+        }
         for (b, r) in &l.buttons {
             let r = shift(*r);
             let warm = hover[*b as usize];
@@ -1086,6 +1214,13 @@ impl Ui {
                     p.line(Point::new(x, y + 4.8 * s), Point::new(x, y + 7.4 * s), 1.5 * s, color);
                     continue;
                 }
+                Button::Usage => {
+                    p.write(&self.spent.borrow().line(), fonts.small, mix(c.faint, c.text, warm), r, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                    continue;
+                }
+                Button::AllowAll => (trust::BUTTON, c.button, RED),
+                Button::TurnOff => (trust::OFF, c.button, c.text),
+                Button::Microphone => (MICROPHONE, c.button, c.text),
                 Button::Stop => (STOP, c.button, c.text),
                 Button::Allow => (ALLOW, AMBER, INK),
                 Button::Deny => (DENY, c.button, c.text),
@@ -1133,6 +1268,19 @@ impl Ui {
     fn button_at(&self, p: LPARAM) -> Option<Button> {
         let (x, y) = self.spot(p);
         self.layout.borrow().buttons.iter().find(|(_, r)| within(r, x, y)).map(|(b, _)| *b)
+    }
+
+    /// The link in a reply under this point.
+    fn link_at(&self, p: LPARAM) -> Option<String> {
+        let (x, y) = self.spot(p);
+        let l = self.layout.borrow();
+        if !within(&l.content, x, y) {
+            return None;
+        }
+        let (x, y) = (x - l.content.left, y - l.content.top + self.moves.borrow().scroll.now.round() as i32);
+        let item = l.items.iter().find(|i| within(&i.at, x, y))?;
+        let (x, y) = (x - item.at.left, y - item.at.top);
+        item.page.as_ref()?.runs.iter().find(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)?.link.clone()
     }
 
     fn hover(&self, over: Option<Button>) {
@@ -1340,6 +1488,7 @@ const RED: Color = [232.0, 64.0, 58.0];
 const STOP: &str = "Stop";
 const ALLOW: &str = "Allow once";
 const DENY: &str = "Don’t allow";
+const MICROPHONE: &str = "Open Microphone Settings";
 
 unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let zero = LRESULT(0);
@@ -1377,7 +1526,12 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: L
         // The panel works without taking the keyboard from the app underneath; only the text field needs it.
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE => {
-            with_ui(|ui| ui.hover(ui.button_at(lp)));
+            with_ui(|ui| {
+                ui.hover(ui.button_at(lp));
+                if ui.link_at(lp).is_some() {
+                    SetCursor(LoadCursorW(None, IDC_HAND).ok());
+                }
+            });
             let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             let _ = TrackMouseEvent(&mut t);
             return zero;
@@ -1397,12 +1551,13 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: L
             return zero;
         }
         WM_LBUTTONDOWN => {
-            let mut over = None;
+            let mut free = true;
             with_ui(|ui| {
-                over = ui.button_at(lp);
+                let over = ui.button_at(lp);
                 ui.pressed.set(over);
+                free = over.is_none() && ui.link_at(lp).is_none();
             });
-            if over.is_none() {
+            if free {
                 // Anywhere else, the panel can be dragged.
                 let _ = ReleaseCapture();
                 SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
@@ -1414,6 +1569,8 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: L
                 let pressed = ui.pressed.take();
                 if let Some(b) = ui.button_at(lp).filter(|b| Some(*b) == pressed) {
                     ui.click(b);
+                } else if let Some(url) = ui.link_at(lp).filter(|_| pressed.is_none()).and_then(|l| markdown::safe_link(&l)) {
+                    let _ = apps::open_url(&url);
                 }
             });
             return zero;
@@ -1475,6 +1632,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             });
             return LRESULT(brush.0 as isize);
         }
+        // The user changed the text. Our own changes do not come with this.
+        WM_COMMAND if (wp.0 >> 16) as u32 == EN_CHANGE => with_ui(|ui| ui.typed()),
         WM_ACTIVATE => {
             let active = wp.0 & 0xFFFF != WA_INACTIVE as usize;
             with_ui(|ui| {
@@ -1499,8 +1658,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
 
 unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM, id: usize, _: usize) -> LRESULT {
     const CTRL_A: usize = 1;
+    let shift = || GetKeyState(VK_SHIFT.0 as i32) < 0;
     match message {
-        WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize && id == 1 => {
+        // Return sends. With Shift, the field starts a new line, which it does at the character that follows.
+        WM_KEYDOWN if wp.0 == VK_RETURN.0 as usize && id == 1 && !shift() => {
             with_ui(|ui| ui.submit());
             return LRESULT(0);
         }
@@ -1514,7 +1675,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
             return LRESULT(0);
         }
         // Edit fields beep at these unless someone takes them.
-        WM_CHAR if wp.0 == VK_RETURN.0 as usize || wp.0 == VK_ESCAPE.0 as usize => return LRESULT(0),
+        WM_CHAR if (wp.0 == VK_RETURN.0 as usize && !shift()) || wp.0 == VK_ESCAPE.0 as usize => return LRESULT(0),
         WM_CHAR if wp.0 == CTRL_A => {
             SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             return LRESULT(0);
